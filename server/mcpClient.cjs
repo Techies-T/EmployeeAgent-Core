@@ -1,8 +1,10 @@
 const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
 const { SSEClientTransport } = require("@modelcontextprotocol/sdk/client/sse.js");
+const jwt = require('jsonwebtoken');
 const db = require('./db.cjs');
 const { decrypt } = require('./crypto.cjs');
 const auditDb = require('./auditDb.cjs');
+const sessionService = require('./services/sessionService.cjs');
 const mcpHarnessService = require('./services/mcpHarnessService.cjs');
 const {
     hydrateAllPolicies,
@@ -21,6 +23,37 @@ async function loadHydratedPolicies() {
         return hydrateAllPolicies(raw, knownIds);
     } catch (e) {
         return hydrateAllPolicies({}, []);
+    }
+}
+
+// Knowledge Base MCP の分析ツール（ユーザーの RBAC Pod 境界を内部コンテキストとして強制するもの）
+const KNOWLEDGE_POD_SCOPED_TOOLS = new Set([
+    'get_author_post_counts',
+    'get_knowledge_token_counts',
+    'get_knowledge_token_crosstab',
+    'get_ai_usage_by_author_and_model',
+    'analyze_know_who'
+]);
+
+/**
+ * ユーザーの RBAC_POLICIES から allowedPods を導出（admin は ['*']）。ユーザー不明時は共通(パブリック)Podのみ [] 。
+ */
+async function resolveAllowedPodsForUser(user) {
+    if (!user) return [];
+    try {
+        const roles = String(user.role || 'user').split(',').map(r => r.trim()).filter(Boolean);
+        if (roles.includes('admin')) return ['*'];
+        const rbacPolicies = JSON.parse((await db.getSetting('RBAC_POLICIES')) || '{}');
+        const pods = [];
+        roles.forEach(r => {
+            const policy = rbacPolicies[r] || {};
+            (Array.isArray(policy.allowed_pods) ? policy.allowed_pods : []).forEach(p => {
+                if (!pods.includes(p)) pods.push(p);
+            });
+        });
+        return pods;
+    } catch (e) {
+        return [];
     }
 }
 
@@ -52,11 +85,12 @@ async function refreshConnections() {
                     }
                 }
 
+                // OAuth クレデンシャル (token_url + client_id) が設定されている場合は localhost でも ZTA Gateway (JWT A2A 認証) を優先
                 const inferredMode = row.connection_mode || (
-                    (row.endpoint_url || '').includes('localhost:8080/api/mcp/')
-                        ? 'builtin_local'
-                        : (row.token_url && row.client_id)
-                            ? 'zta_gateway'
+                    (row.token_url && row.client_id)
+                        ? 'zta_gateway'
+                        : (row.endpoint_url || '').includes('localhost:8080/api/mcp/')
+                            ? 'builtin_local'
                             : 'direct_public'
                 );
 
@@ -113,12 +147,43 @@ async function refreshConnections() {
     });
 }
 
+function resolveBuiltinMcpAudience(endpointUrl) {
+    const raw = String(endpointUrl || '');
+    if (raw.includes('/api/mcp/knowledge')) return 'mcp:knowledge';
+    if (raw.includes('/api/mcp/gemma')) return 'mcp:gemma';
+    if (raw.includes('/api/mcp/datamart')) return 'mcp:datamart';
+    return null;
+}
+
+function issueBuiltinLocalAgentToken(connState) {
+    const aud = resolveBuiltinMcpAudience(connState.endpoint_url);
+    if (!aud) return null;
+    const token = jwt.sign(
+        {
+            type: 'agent_token',
+            iss: 'ea-core-auth',
+            sub: 'ea-core-host',
+            aud,
+            scope: 'mcp:internal',
+            allowed_pods: ['*']
+        },
+        sessionService.getJwtSecret(),
+        { algorithm: 'HS256', expiresIn: '15m' }
+    );
+    connState.tokenCache.accessToken = token;
+    connState.tokenCache.expiresAt = Date.now() + 12 * 60 * 1000;
+    return token;
+}
+
 /**
  * Fetches an OAuth token using Client Credentials for a specific server
  */
 async function getOAuthToken(connState, user = null, req = null, isRefresh = false) {
-    if (connState.connection_mode === 'direct_public' || connState.connection_mode === 'builtin_local') {
+    if (connState.connection_mode === 'direct_public') {
         return null;
+    }
+    if (connState.connection_mode === 'builtin_local') {
+        return issueBuiltinLocalAgentToken(connState);
     }
     if (!connState.token_url) {
         return null;
@@ -207,7 +272,7 @@ async function getOAuthToken(connState, user = null, req = null, isRefresh = fal
  * Returns a valid access token for a server
  */
 async function getValidToken(connState, user = null, req = null) {
-    if (connState.connection_mode === 'direct_public' || connState.connection_mode === 'builtin_local') {
+    if (connState.connection_mode === 'direct_public') {
         return null;
     }
     const isRefresh = !!connState.tokenCache.accessToken;
@@ -233,17 +298,32 @@ async function ensureConnection(connState, user = null, req = null) {
         
         const sseUrl = new URL(connState.endpoint_url);
         let requestInit = {};
+        let eventSourceInit = undefined;
 
         if (token) {
-            sseUrl.searchParams.set('access_token', token);
-            requestInit = {
-                headers: {
-                    'Authorization': `Bearer ${token}`
-                }
+            // builtin_local (ZTA準拠) はクエリ文字列トークンを禁止し、Authorization: Bearer ヘッダのみで認証する
+            if (connState.connection_mode !== 'builtin_local') {
+                sseUrl.searchParams.set('access_token', token);
+            }
+            const authHeaders = {
+                'Authorization': `Bearer ${token}`
+            };
+            requestInit = { headers: authHeaders };
+            eventSourceInit = {
+                fetch: (url, init) => fetch(url, {
+                    ...init,
+                    headers: {
+                        ...(init && init.headers ? init.headers : {}),
+                        ...authHeaders
+                    }
+                })
             };
         }
 
-        connState.mcpTransport = new SSEClientTransport(sseUrl, { requestInit });
+        connState.mcpTransport = new SSEClientTransport(
+            sseUrl,
+            eventSourceInit ? { requestInit, eventSourceInit } : { requestInit }
+        );
 
         connState.mcpClientInstance = new Client(
             {
@@ -519,12 +599,15 @@ async function callMcpTool(name, args, allowedWidgets = ['*'], user = null, req 
 
     let isRetry = false;
 
+    // ZTA/RBAC: ナレッジ分析ツールには呼び出しユーザーの allowedPods を必ず上書き注入（LLM/ユーザー指定の _allowedPods は無視）
+    const injectedAllowedPods = KNOWLEDGE_POD_SCOPED_TOOLS.has(name) ? await resolveAllowedPodsForUser(user) : null;
+
     const executeWithRetry = async () => {
         try {
             const client = await ensureConnection(targetConnState, user, req);
             const endpointStr = targetConnState.endpoint_url || '';
             const isZtaGatewayProxy = endpointStr.includes(':8085') || endpointStr.includes('zta-mcp-gateway');
-            const toolCallArgs = (isZtaGatewayProxy && user)
+            let toolCallArgs = (isZtaGatewayProxy && user)
                 ? {
                     ...(args || {}),
                     _zta_context: {
@@ -535,6 +618,9 @@ async function callMcpTool(name, args, allowedWidgets = ['*'], user = null, req 
                     }
                 }
                 : (args || {});
+            if (injectedAllowedPods) {
+                toolCallArgs = { ...toolCallArgs, _allowedPods: injectedAllowedPods };
+            }
 
             const result = await client.callTool({
                 name: name,
@@ -566,11 +652,28 @@ async function callMcpTool(name, args, allowedWidgets = ['*'], user = null, req 
             return result;
         } catch (error) {
             const errMsg = error.message || String(error);
-            const isSessionExpired = errMsg.includes("SSE session not found") || 
+            const isAuthError = error.code === 401 || error.status === 401 ||
+                                /\b401\b/.test(errMsg) ||
+                                /unauthorized/i.test(errMsg) ||
+                                errMsg.includes("Invalid or expired token") ||
+                                errMsg.includes("Token expired");
+            const isSessionExpired = isAuthError ||
+                                     errMsg.includes("SSE session not found") || 
                                      errMsg.includes("expired") || 
                                      errMsg.includes("ECONNRESET") || 
+                                     errMsg.includes("ECONNREFUSED") || 
+                                     errMsg.includes("EPIPE") || 
+                                     errMsg.includes("terminated") || 
+                                     errMsg.includes("SSE error") || 
                                      errMsg.includes("fetch failed") ||
-                                     errMsg.includes("closed");
+                                     errMsg.includes("closed") ||
+                                     errMsg.includes("Not connected");
+
+            // ZTA: 認証エラー時は期限切れ/失効トークンをキャッシュから破棄し、再接続時に OAuth トークンをサイレントリフレッシュする
+            if (isAuthError && targetConnState.tokenCache) {
+                targetConnState.tokenCache.accessToken = null;
+                targetConnState.tokenCache.expiresAt = null;
+            }
 
             if (targetConnState.mcpTransport) {
                 try { await targetConnState.mcpTransport.close(); } catch(e) {}
@@ -579,7 +682,7 @@ async function callMcpTool(name, args, allowedWidgets = ['*'], user = null, req 
             targetConnState.mcpClientInstance = null;
 
             if (!isRetry && isSessionExpired) {
-                console.warn(`[MCP ${targetConnState.name}] Session expired or connection lost (${errMsg}). Auto-reconnecting and retrying tool '${name}'...`);
+                console.warn(`[MCP ${targetConnState.name}] Session expired / unauthorized / connection lost (${errMsg}). Silently refreshing ZTA token, reconnecting SSE and retrying tool '${name}' once...`);
                 isRetry = true;
                 return await executeWithRetry();
             }

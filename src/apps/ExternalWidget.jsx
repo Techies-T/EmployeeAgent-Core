@@ -1,10 +1,22 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useMemo } from 'react';
 
 const ExternalWidget = ({ url, title = "External Widget", widgetId = "unknown" }) => {
     const iframeRef = useRef(null);
     const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState(null);
     const [agentToken, setAgentToken] = useState(null);
+
+    const { trustedOrigin, isCrossOrigin } = useMemo(() => {
+        try {
+            const parsed = new URL(url, window.location.origin);
+            return {
+                trustedOrigin: parsed.origin,
+                isCrossOrigin: parsed.origin !== 'null' && parsed.origin !== window.location.origin
+            };
+        } catch {
+            return { trustedOrigin: null, isCrossOrigin: false };
+        }
+    }, [url]);
 
     // ZTA: Perform Token Exchange for A2A Auth
     useEffect(() => {
@@ -44,17 +56,21 @@ const ExternalWidget = ({ url, title = "External Widget", widgetId = "unknown" }
     }, [widgetId, title]);
 
     useEffect(() => {
-        // 外部ウィジェット（子Iframe）からのメッセージを受信するリスナー
+        // sandbox="allow-scripts allow-forms"（allow-same-origin なし）の不透明オリジンおよび指定オリジンに対応し、event.source 一致を強制
         const handleMessage = async (event) => {
-            // セキュリティ: 今回はローカルのデモ用なのでスキップしていますが、
-            // 本番環境では event.origin を検証し、許可されたSkill URLからのみ受け付けます。
+            const expectedWin = iframeRef.current?.contentWindow;
+            if (!expectedWin || event.source !== expectedWin || !trustedOrigin) {
+                return;
+            }
+            if (event.origin !== 'null' && event.origin !== trustedOrigin) {
+                return;
+            }
 
             const data = event.data;
-            if (!data || !data.type) return;
+            if (!data || typeof data !== 'object' || !data.type) return;
 
             // ZTA トークンの自動更新（サイレントリフレッシュ）要求の処理
             if (data.type === 'REQUEST_A2A_TOKEN') {
-                console.log("[Host] Received REQUEST_A2A_TOKEN from widget:", data.skillId);
                 try {
                     const res = await fetch('/api/auth/token-exchange', {
                         method: 'POST',
@@ -64,51 +80,43 @@ const ExternalWidget = ({ url, title = "External Widget", widgetId = "unknown" }
                             audience: widgetId
                         })
                     });
-                    
+
                     if (!res.ok) {
                         throw new Error("Failed to re-obtain agent authentication token during silent refresh.");
                     }
-                    
+
                     const tokenData = await res.json();
                     const newToken = tokenData.access_token;
-                    
-                    // 新しいトークンを state に保持
+
                     setAgentToken(newToken);
-                    
-                    // 即座に子 Iframe に対して新しい ZTA トークンを返送
-                    if (iframeRef.current && iframeRef.current.contentWindow) {
+
+                    if (iframeRef.current && iframeRef.current.contentWindow && trustedOrigin) {
                         iframeRef.current.contentWindow.postMessage({
                             type: 'ZTA_AUTH_TOKEN',
                             payload: { token: newToken }
-                        }, '*');
-                        console.log("[Host] Successfully sent refreshed ZTA token to widget.");
+                        }, trustedOrigin);
                     }
                 } catch (refreshErr) {
                     console.error("[Host] Token silent refresh exchange error:", refreshErr);
                 }
             }
 
-            // 'demo-skill'など、特定のソースからのメッセージか確認
             if (data.source === 'demo-skill' && data.type === 'AI_REQUEST') {
-                console.log("[Host] Received AI_REQUEST from widget:", data.payload);
-
                 try {
-                    // Gemini API (MacOSUI本体のバックエンド) を呼び出す
                     const response = await fetch('/api/gemini', {
                         method: 'POST',
                         headers: {
                             'Content-Type': 'application/json'
                         },
                         body: JSON.stringify({
-                            message: data.payload.prompt,
+                            message: data.payload?.prompt || '',
                             history: [],
                             config: { mode: 'normal', grounding: false }
                         })
                     });
 
                     const result = await response.json();
-                    
-                    // 非同期Jobポーリング処理 (簡略化)
+
                     if (result.jobId) {
                         const pollInterval = setInterval(async () => {
                             try {
@@ -116,20 +124,19 @@ const ExternalWidget = ({ url, title = "External Widget", widgetId = "unknown" }
                                 const jobData = await jobRes.json();
                                 if (jobData.state === 'completed') {
                                     clearInterval(pollInterval);
-                                    // ウィジェット（子Iframe）に結果を返す
-                                    if (iframeRef.current && iframeRef.current.contentWindow) {
+                                    if (iframeRef.current && iframeRef.current.contentWindow && trustedOrigin) {
                                         iframeRef.current.contentWindow.postMessage({
                                             type: 'AI_RESPONSE',
                                             payload: { result: jobData.reply }
-                                        }, '*');
+                                        }, trustedOrigin);
                                     }
                                 } else if (jobData.state === 'failed') {
                                     clearInterval(pollInterval);
-                                    if (iframeRef.current && iframeRef.current.contentWindow) {
+                                    if (iframeRef.current && iframeRef.current.contentWindow && trustedOrigin) {
                                         iframeRef.current.contentWindow.postMessage({
                                             type: 'AI_RESPONSE',
                                             payload: { error: jobData.error || 'Job failed' }
-                                        }, '*');
+                                        }, trustedOrigin);
                                     }
                                 }
                             } catch (e) {
@@ -138,22 +145,21 @@ const ExternalWidget = ({ url, title = "External Widget", widgetId = "unknown" }
                             }
                         }, 2000);
                     } else if (result.reply) {
-                        // 即時応答の場合
-                        if (iframeRef.current && iframeRef.current.contentWindow) {
+                        if (iframeRef.current && iframeRef.current.contentWindow && trustedOrigin) {
                             iframeRef.current.contentWindow.postMessage({
                                 type: 'AI_RESPONSE',
                                 payload: { result: result.reply }
-                            }, '*');
+                            }, trustedOrigin);
                         }
                     }
 
                 } catch (err) {
                     console.error("[Host] AI request failed", err);
-                    if (iframeRef.current && iframeRef.current.contentWindow) {
+                    if (iframeRef.current && iframeRef.current.contentWindow && trustedOrigin) {
                         iframeRef.current.contentWindow.postMessage({
                             type: 'AI_RESPONSE',
                             payload: { error: err.message }
-                        }, '*');
+                        }, trustedOrigin);
                     }
                 }
             }
@@ -161,16 +167,16 @@ const ExternalWidget = ({ url, title = "External Widget", widgetId = "unknown" }
 
         window.addEventListener('message', handleMessage);
         return () => window.removeEventListener('message', handleMessage);
-    }, [widgetId]);
+    }, [widgetId, trustedOrigin]);
 
     const handleIframeLoad = () => {
         setIsLoading(false);
-        // Send the agent token to the external widget so it can verify the user's identity
-        if (iframeRef.current && iframeRef.current.contentWindow && agentToken) {
+        // Send the agent token only to verified cross-origin targetOrigin (never '*')
+        if (iframeRef.current && iframeRef.current.contentWindow && agentToken && isCrossOrigin && trustedOrigin) {
             iframeRef.current.contentWindow.postMessage({
                 type: 'ZTA_AUTH_TOKEN',
                 payload: { token: agentToken }
-            }, '*');
+            }, trustedOrigin);
         }
     };
 
@@ -196,7 +202,8 @@ const ExternalWidget = ({ url, title = "External Widget", widgetId = "unknown" }
                     src={url}
                     title={title}
                     className="w-full h-full border-0"
-                    sandbox="allow-scripts allow-same-origin allow-forms"
+                    sandbox="allow-scripts allow-forms"
+                    referrerPolicy="no-referrer"
                     onLoad={handleIframeLoad}
                     onError={handleIframeError}
                 />

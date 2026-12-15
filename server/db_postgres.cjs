@@ -1,20 +1,264 @@
 const { Pool } = require('pg');
+const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+
+const DEFAULT_TENANT_ID = '00000000-0000-4000-8000-000000000001';
+const DEFAULT_WORKSPACE_ID = '00000000-0000-4000-8000-000000000101';
+
+const RUNTIME_ROLES = Object.freeze([
+    'ea_app_role',
+    'ea_pdp_evaluator',
+    'ea_pdp_mcp_writer',
+    'ea_pdp_know_writer',
+    'ea_pdp_control_writer',
+    'ea_audit_reader',
+    'ea_auth_scheduler',
+    'ea_audit_scheduler'
+]);
+
+const ALLOWED_GUC_MAP = Object.freeze({
+    tenant_id: 'app.current_tenant_id',
+    workspace_id: 'app.current_workspace_id',
+    actor_id: 'app.current_actor_id',
+    assumed_role: 'app.current_assumed_role',
+    allowed_domain: 'app.current_allowed_domain',
+    jit_lease_id: 'app.current_jit_lease_id',
+    allow_all_domains: 'app.current_allow_all_domains',
+    allow_all_workspaces: 'app.current_allow_all_workspaces',
+    change_type: 'app.current_change_type',
+    change_reason: 'app.current_change_reason',
+    preauth_session_hash: 'app.current_preauth_session_hash',
+    passkey_enroll_verified: 'app.current_passkey_enroll_verified',
+    policy_relax_approved: 'app.current_policy_relax_approved',
+    is_system_scheduler: 'app.is_system_scheduler'
+});
+
+function buildSslConfig() {
+    if (process.env.DB_SSL === 'false' || process.env.DB_SSL === '0') {
+        if (process.env.NODE_ENV === 'production') {
+            throw new Error('FATAL ZTA DB VIOLATION: DB_SSL cannot be disabled in production.');
+        }
+        return false;
+    }
+    const host = (process.env.DB_HOST || 'localhost').toLowerCase();
+    if (process.env.NODE_ENV !== 'production' && (host === 'localhost' || host === '127.0.0.1') && process.env.DB_SSL !== 'true') {
+        return false;
+    }
+    // M-35: Production TLS MUST verify server certificate (rejectUnauthorized: true)
+    const sslOpts = { rejectUnauthorized: true };
+    if (process.env.PG_SSL_CA) {
+        sslOpts.ca = process.env.PG_SSL_CA.replace(/\\n/g, '\n');
+    } else if (process.env.PG_SSL_CA_PATH && fs.existsSync(process.env.PG_SSL_CA_PATH)) {
+        sslOpts.ca = fs.readFileSync(process.env.PG_SSL_CA_PATH, 'utf8');
+    }
+    return sslOpts;
+}
+
+function getBasePgConfig() {
+    return {
+        host: process.env.DB_HOST || 'localhost',
+        database: process.env.DB_NAME || 'ea_core',
+        port: parseInt(process.env.DB_PORT || '5432', 10),
+        ssl: buildSslConfig()
+    };
+}
 
 const pool = new Pool({
-    host: process.env.DB_HOST,
+    ...getBasePgConfig(),
     user: process.env.DB_USER,
-    password: process.env.DB_PASSWORD,
-    database: process.env.DB_NAME,
-    port: 5432,
-    ssl: { rejectUnauthorized: false },
+    password: process.env.DB_PASSWORD
 });
 
 pool.on('error', (err) => {
     console.error('Unexpected error on idle client', err);
 });
 
+const rolePools = new Map();
+
+function getRoleCredentials(poolRole) {
+    const upper = String(poolRole || '').toUpperCase();
+    const envUser = process.env[`DB_ROLE_${upper}_USER`];
+    const envPass = process.env[`DB_ROLE_${upper}_PASSWORD`];
+    if (envUser || envPass) {
+        return { user: envUser || poolRole, password: envPass };
+    }
+    if (process.env.DB_MULTI_ROLE_ENABLED === 'true') {
+        if (process.env.NODE_ENV === 'production') {
+            throw new Error(`FATAL ZTA DB CONFIG: Missing production credentials for DB role '${poolRole}' (DB_ROLE_${upper}_PASSWORD).`);
+        }
+        return { user: poolRole, password: `${poolRole}_dev_pw` };
+    }
+    return null;
+}
+
+function getRolePool(poolRole = 'ea_app_role') {
+    if (!RUNTIME_ROLES.includes(poolRole)) {
+        throw new Error(`Invalid DB runtime role requested: ${poolRole}`);
+    }
+    if (rolePools.has(poolRole)) {
+        return rolePools.get(poolRole);
+    }
+    const creds = getRoleCredentials(poolRole);
+    if (!creds) {
+        if (process.env.NODE_ENV === 'production') {
+            throw new Error(`FATAL ZTA DB CONFIG: Multi-role DB separation is required in production (missing role '${poolRole}').`);
+        }
+        return pool;
+    }
+    const rPool = new Pool({
+        ...getBasePgConfig(),
+        user: creds.user,
+        password: creds.password,
+        max: parseInt(process.env.DB_ROLE_POOL_MAX || '10', 10)
+    });
+    rPool.on('error', (err) => {
+        console.error(`[DB Role Pool:${poolRole}] Unexpected error on idle client`, err);
+    });
+    rolePools.set(poolRole, rPool);
+    return rPool;
+}
+
+async function verifyProductionRoleSecurity() {
+    const results = [];
+
+    // M-20: Also inspect the main default pool (DB_USER) for SUPERUSER / BYPASSRLS
+    const mainRes = await pool.query(
+        `SELECT current_user AS role_name, rolsuper, rolbypassrls
+           FROM pg_roles
+          WHERE rolname = current_user`
+    );
+    const mainRow = mainRes.rows[0];
+    if (!mainRow) {
+        throw new Error('ZTA DB check failed: could not inspect pg_roles for main pool');
+    }
+    if (process.env.NODE_ENV === 'production' && (mainRow.rolsuper || mainRow.rolbypassrls)) {
+        throw new Error(
+            `FATAL ZTA DB VIOLATION: Main DB pool user '${mainRow.role_name}' has SUPERUSER=${mainRow.rolsuper}, BYPASSRLS=${mainRow.rolbypassrls}`
+        );
+    }
+    results.push({ requested: 'main_pool', actual: mainRow.role_name, rolsuper: mainRow.rolsuper, rolbypassrls: mainRow.rolbypassrls });
+
+    for (const roleName of RUNTIME_ROLES) {
+        const rPool = getRolePool(roleName);
+        const { rows } = await rPool.query(
+            `SELECT current_user AS role_name, rolsuper, rolbypassrls
+               FROM pg_roles
+              WHERE rolname = current_user`
+        );
+        const row = rows[0];
+        if (!row) {
+            throw new Error(`ZTA DB check failed: could not inspect pg_roles for ${roleName}`);
+        }
+        if (process.env.NODE_ENV === 'production' && (row.rolsuper || row.rolbypassrls)) {
+            throw new Error(
+                `FATAL ZTA DB VIOLATION: Runtime DB role '${row.role_name}' has SUPERUSER=${row.rolsuper}, BYPASSRLS=${row.rolbypassrls}`
+            );
+        }
+        results.push({ requested: roleName, actual: row.role_name, rolsuper: row.rolsuper, rolbypassrls: row.rolbypassrls });
+    }
+    return results;
+}
+
+function convertPlaceholders(sql) {
+    if (!sql || sql.includes('$1')) return sql;
+    let i = 1;
+    return sql.replace(/\?/g, () => '$' + (i++));
+}
+
+function wrapTxClient(client, poolRole, rlsContext) {
+    return {
+        dbType: 'postgres',
+        poolRole,
+        rlsContext,
+        rawClient: client,
+        async query(sql, params = []) {
+            return client.query(convertPlaceholders(sql), params);
+        },
+        async get(sql, params = []) {
+            const res = await client.query(convertPlaceholders(sql), params);
+            return res.rows && res.rows.length > 0 ? res.rows[0] : null;
+        },
+        async all(sql, params = []) {
+            const res = await client.query(convertPlaceholders(sql), params);
+            return res.rows || [];
+        },
+        async run(sql, params = []) {
+            const pgSql = convertPlaceholders(sql);
+            const res = await client.query(pgSql, params);
+            return {
+                lastID: res.rows && res.rows[0] && res.rows[0].id ? res.rows[0].id : 0,
+                changes: res.rowCount || 0,
+                rows: res.rows || []
+            };
+        }
+    };
+}
+
+async function withRlsTransaction(poolRole, ctx, fn) {
+    if (typeof ctx === 'function') {
+        fn = ctx;
+        ctx = {};
+    }
+    const targetPool = getRolePool(poolRole || 'ea_app_role');
+    const client = await targetPool.connect();
+    try {
+        await client.query('BEGIN');
+        const safeCtx = ctx || {};
+        // M-23 Fail-Closed: Reject unknown/camelCase GUC keys instead of silently skipping them
+        const validGucNames = new Set(Object.values(ALLOWED_GUC_MAP));
+        for (const k of Object.keys(safeCtx)) {
+            if (!Object.prototype.hasOwnProperty.call(ALLOWED_GUC_MAP, k) && !validGucNames.has(k)) {
+                throw new Error(`Invalid RLS GUC context key '${k}' (must use snake_case keys from ALLOWED_GUC_MAP)`);
+            }
+        }
+        for (const [key, gucName] of Object.entries(ALLOWED_GUC_MAP)) {
+            const rawVal = safeCtx[key] !== undefined ? safeCtx[key] : safeCtx[gucName];
+            if (rawVal !== undefined && rawVal !== null) {
+                const strVal = typeof rawVal === 'boolean' ? (rawVal ? 'true' : 'false') : String(rawVal);
+                await client.query('SELECT set_config($1, $2, true)', [gucName, strVal]);
+            }
+        }
+        const tx = wrapTxClient(client, poolRole || 'ea_app_role', safeCtx);
+        const result = await fn(tx);
+        await client.query('COMMIT');
+        return result;
+    } catch (err) {
+        try {
+            await client.query('ROLLBACK');
+        } catch (rbErr) {
+            console.error('[DB Postgres] ROLLBACK error:', rbErr.message);
+        }
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
+async function withTransaction(fn) {
+    return withRlsTransaction('ea_app_role', {}, fn);
+}
+
+async function closePools() {
+    const closers = [pool.end()];
+    for (const rPool of rolePools.values()) {
+        closers.push(rPool.end());
+    }
+    rolePools.clear();
+    await Promise.allSettled(closers);
+}
+
 const db = {
+    dbType: 'postgres',
+    DEFAULT_TENANT_ID,
+    DEFAULT_WORKSPACE_ID,
+    RUNTIME_ROLES,
+    pool,
+    getRolePool,
+    withRlsTransaction,
+    withTransaction,
+    verifyProductionRoleSecurity,
+    closePools,
     serialize: function (cb) {
         if (cb) cb();
     },
@@ -85,19 +329,75 @@ const db = {
     }
 };
 
+let resolveReady;
+db.ready = new Promise((resolve) => {
+    resolveReady = resolve;
+});
+
 pool.query("SELECT 1", (err) => {
     if (err) {
         console.error('Error opening database', err.message);
+        resolveReady(false);
     } else {
         console.log('Connected to the PostgreSQL database.');
-        initDb().then(() => autoActivate());
+        initDb()
+            .then(() => autoActivate())
+            .then(() => {
+                if (process.env.NODE_ENV === 'production') {
+                    return verifyProductionRoleSecurity();
+                }
+            })
+            .then(() => resolveReady(true))
+            .catch((initErr) => {
+                console.error('[DB Postgres] Startup security/init failure:', initErr.message);
+                if (process.env.NODE_ENV === 'production') {
+                    process.exit(1);
+                }
+                resolveReady(false);
+            });
     }
 });
 
 async function initDb() {
-    
+    await new Promise(r => pool.query("CREATE EXTENSION IF NOT EXISTS pgcrypto", () => r()));
+
+    await new Promise(r => pool.query(`CREATE TABLE IF NOT EXISTS tenants (
+        tenant_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        slug TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        operation_mode VARCHAR(32) NOT NULL DEFAULT 'solo' CHECK (operation_mode IN ('solo', 'enterprise_strict')),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )`, () => r()));
+    await new Promise(r => pool.query(
+        `INSERT INTO tenants (tenant_id, slug, name, operation_mode)
+         VALUES ($1::UUID, 'default', 'Default Tenant', 'solo')
+         ON CONFLICT (tenant_id) DO NOTHING`,
+        [DEFAULT_TENANT_ID],
+        () => r()
+    ));
+
+    await new Promise(r => pool.query(`CREATE TABLE IF NOT EXISTS workspaces (
+        workspace_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL REFERENCES tenants(tenant_id),
+        slug TEXT NOT NULL,
+        name TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (tenant_id, slug)
+    )`, () => r()));
+    await new Promise(r => pool.query(
+        `INSERT INTO workspaces (workspace_id, tenant_id, slug, name)
+         VALUES ($1::UUID, $2::UUID, 'default', 'Default Workspace')
+         ON CONFLICT (workspace_id) DO NOTHING`,
+        [DEFAULT_WORKSPACE_ID, DEFAULT_TENANT_ID],
+        () => r()
+    ));
+
         await new Promise(r => pool.query(`CREATE TABLE IF NOT EXISTS users (
     id SERIAL PRIMARY KEY,
+    user_uuid UUID UNIQUE NOT NULL DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL DEFAULT '00000000-0000-4000-8000-000000000001'::UUID,
     google_id TEXT UNIQUE,
     email TEXT,
     name TEXT,
@@ -108,6 +408,9 @@ async function initDb() {
     deep_research_date TEXT,
     deep_research_count INTEGER DEFAULT 0,
     role TEXT DEFAULT 'user',
+    status VARCHAR(24) NOT NULL DEFAULT 'ACTIVE',
+    permission_boundary VARCHAR(64) NOT NULL DEFAULT 'standard-user-boundary',
+    is_standing_admin BOOLEAN NOT NULL DEFAULT false,
     deep_research_enabled INTEGER DEFAULT 0,
     token_expiry INTEGER,
     current_room TEXT DEFAULT 'open-space',
@@ -123,6 +426,14 @@ async function initDb() {
     last_active_at TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   )`, () => r()));
+
+    await new Promise(r => pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS user_uuid UUID DEFAULT gen_random_uuid()", () => r()));
+    await new Promise(r => pool.query("UPDATE users SET user_uuid = gen_random_uuid() WHERE user_uuid IS NULL", () => r()));
+    await new Promise(r => pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id UUID DEFAULT '00000000-0000-4000-8000-000000000001'::UUID", () => r()));
+    await new Promise(r => pool.query("UPDATE users SET tenant_id = '00000000-0000-4000-8000-000000000001'::UUID WHERE tenant_id IS NULL", () => r()));
+    await new Promise(r => pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(24) NOT NULL DEFAULT 'ACTIVE'", () => r()));
+    await new Promise(r => pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS permission_boundary VARCHAR(64) NOT NULL DEFAULT 'standard-user-boundary'", () => r()));
+    await new Promise(r => pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_standing_admin BOOLEAN NOT NULL DEFAULT false", () => r()));
 
     // Migration for existing table
     await new Promise(r => pool.query("ALTER TABLE users ADD COLUMN access_token TEXT", () => r()));
@@ -320,9 +631,16 @@ async function initDb() {
         token_url TEXT,
         client_id TEXT,
         client_secret TEXT,
+        connection_mode TEXT DEFAULT 'zta_gateway',
+        domain_key TEXT DEFAULT '',
+        workspace_id UUID NOT NULL DEFAULT '00000000-0000-4000-8000-000000000101',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )`, () => r()));
+    await new Promise(r => pool.query("ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS connection_mode TEXT DEFAULT 'zta_gateway'", () => r()));
+    await new Promise(r => pool.query("ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS domain_key TEXT DEFAULT ''", () => r()));
+    await new Promise(r => pool.query("ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS workspace_id UUID NOT NULL DEFAULT '00000000-0000-4000-8000-000000000101'", () => r()));
+    await new Promise(r => pool.query("DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ea_app_role') THEN EXECUTE 'GRANT SELECT (id, workspace_id) ON public.mcp_servers TO ea_app_role'; END IF; IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ea_pdp_mcp_writer') THEN EXECUTE 'GRANT SELECT (id, workspace_id) ON public.mcp_servers TO ea_pdp_mcp_writer'; END IF; END $$;", () => r()));
     await new Promise(r => pool.query("UPDATE mcp_servers SET endpoint_url = REPLACE(endpoint_url, 'https://localhost', 'http://localhost'), token_url = REPLACE(token_url, 'https://localhost', 'http://localhost') WHERE endpoint_url LIKE 'https://localhost%'", () => r()));
 
     // MCP Tasks (SEP-2663 Async Stateless Tasks)
@@ -363,6 +681,8 @@ async function initDb() {
 
     // Add pod_id column to existing tables for logical separation
     await new Promise(r => pool.query("ALTER TABLE knowledge_articles ADD COLUMN pod_id TEXT", () => r()));
+    await new Promise(r => pool.query("ALTER TABLE knowledge_articles ADD COLUMN model_name TEXT", () => r()));
+    await new Promise(r => pool.query("UPDATE knowledge_articles SET model_name = 'manual' WHERE model_name IS NULL OR model_name = ''", () => r()));
     await new Promise(r => pool.query("ALTER TABLE deep_research_workflow_definitions ADD COLUMN pod_id TEXT", () => r()));
     await new Promise(r => pool.query("ALTER TABLE deep_research_workflows ADD COLUMN pod_id TEXT", () => r()));
     await new Promise(r => pool.query("ALTER TABLE deep_research_history ADD COLUMN pod_id TEXT", () => r()));
@@ -623,28 +943,35 @@ async function autoActivate() {
         });
         console.log("DEBUG: kbMcpCount fetched:", kbMcpCount);
 
+        // N-C1: 既存のハードコード済み組み込み MCP クレデンシャル（macos-ui-internal-client）を安全に無効化
+        await new Promise((resolve) => {
+            db.run(
+                `UPDATE mcp_servers
+                    SET client_id = NULL,
+                        client_secret = NULL,
+                        token_url = NULL,
+                        connection_mode = 'builtin_local'
+                  WHERE client_id = 'macos-ui-internal-client'`,
+                [],
+                () => resolve()
+            );
+        });
+
         if (kbMcpCount === 0) {
-            console.log('DEBUG: Registering Knowledge Base MCP Server with ZTA credentials...');
+            console.log('DEBUG: Registering Knowledge Base MCP Server (builtin_local, no static seed secret)...');
             
             const domain = process.env.DOMAIN_NAME || 'localhost:8080';
             const isLocalhost = domain.includes('localhost') || domain.includes('127.0.0.1');
             const protocol = isLocalhost ? 'http' : 'https';
             
             const endpointUrl = `${protocol}://${domain}/api/mcp/knowledge/sse`;
-            const tokenUrl = `${protocol}://${domain}/api/auth/token-exchange`;
 
-            const clientId = 'macos-ui-internal-client';
-            const rawSecret = process.env.DB_ENCRYPTION_KEY || 'development-encryption-key-123456';
-            
-            // Import encrypt function dynamically to prevent circular dependencies
-            const { encrypt } = require('./crypto.cjs');
-            const encryptedSecret = encrypt(rawSecret);
-
-            db.run(`INSERT INTO mcp_servers (name, endpoint_url, token_url, client_id, client_secret) VALUES (?, ?, ?, ?, ?)`,
-                ['Knowledge Base MCP (Built-in)', endpointUrl, tokenUrl, clientId, encryptedSecret],
+            db.run(
+                `INSERT INTO mcp_servers (name, endpoint_url, token_url, client_id, client_secret, connection_mode, domain_key) VALUES (?, ?, NULL, NULL, NULL, 'builtin_local', 'knowledge')`,
+                ['Knowledge Base MCP (Built-in)', endpointUrl],
                 (err) => {
                     if (err) console.error('Failed to register Knowledge Base MCP Server', err);
-                    else console.log('DEBUG: Knowledge Base MCP Server registered successfully with ZTA A2A Auth.');
+                    else console.log('DEBUG: Knowledge Base MCP Server registered successfully (builtin_local).');
                 }
             );
         }
@@ -660,26 +987,20 @@ async function autoActivate() {
         console.log("DEBUG: gemmaMcpCount fetched:", gemmaMcpCount);
 
         if (gemmaMcpCount === 0) {
-            console.log('DEBUG: Registering Gemma 4 Local MCP Server with ZTA credentials...');
+            console.log('DEBUG: Registering Gemma 4 Local MCP Server (builtin_local, no static seed secret)...');
             
             const domain = process.env.DOMAIN_NAME || 'localhost:8080';
             const isLocalhost = domain.includes('localhost') || domain.includes('127.0.0.1');
             const protocol = isLocalhost ? 'http' : 'https';
             
             const endpointUrl = `${protocol}://${domain}/api/mcp/gemma/sse`;
-            const tokenUrl = `${protocol}://${domain}/api/auth/token-exchange`;
 
-            const clientId = 'macos-ui-internal-client';
-            const rawSecret = process.env.DB_ENCRYPTION_KEY || 'development-encryption-key-123456';
-            
-            const { encrypt } = require('./crypto.cjs');
-            const encryptedSecret = encrypt(rawSecret);
-
-            db.run(`INSERT INTO mcp_servers (name, endpoint_url, token_url, client_id, client_secret) VALUES (?, ?, ?, ?, ?)`,
-                ['Gemma 4 Local MCP (Built-in)', endpointUrl, tokenUrl, clientId, encryptedSecret],
+            db.run(
+                `INSERT INTO mcp_servers (name, endpoint_url, token_url, client_id, client_secret, connection_mode, domain_key) VALUES (?, ?, NULL, NULL, NULL, 'builtin_local', 'gemma')`,
+                ['Gemma 4 Local MCP (Built-in)', endpointUrl],
                 (err) => {
                     if (err) console.error('Failed to register Gemma 4 Local MCP Server', err);
-                    else console.log('DEBUG: Gemma 4 Local MCP Server registered successfully with ZTA A2A Auth.');
+                    else console.log('DEBUG: Gemma 4 Local MCP Server registered successfully (builtin_local).');
                 }
             );
         }
@@ -751,6 +1072,14 @@ async function autoActivate() {
             { label: "Authorごとの月別投稿数", prompt: "ナレッジベースのAuthorごとの月別投稿数を教えてください" },
             { label: "記事トークン数", prompt: "ナレッジベースの記事ごとのトークン数を教えてください" },
             { label: "トークン数のクロス集計", prompt: "月別と著者別のインプットトークンとアウトプットトークンをクロス集計して表にして" },
+            {
+                label: "📊 Author×モデル別 AI活用分析",
+                prompt: "ナレッジベースMCP（get_ai_usage_by_author_and_model）を使って、Author別×AIモデル別の記事作成数とInput/Outputトークン数のクロス集計を取得し、誰がどのモデルをどれだけ活用しているか一目でわかるインタラクティブなHTMLダッシュボードを作成してください。"
+            },
+            {
+                label: "🧑‍🔬 社内 Know-Who（知見マップ）分析",
+                prompt: "ナレッジベースMCP（analyze_know_who）を使って、社内の誰がどのような専門知見・トピックに強いか（Know-Who分析、部門Pod別の強み、属人化トピック）を分析し、インタラクティブなタレント知見マップHTMLダッシュボードを作成してください。"
+            },
             { label: "AppRunnerメトリクス", prompt: "AppRunnerの最新メトリクスを教えてください" },
             { label: "Docker一覧", prompt: "Dockerのコンテナ一覧を取得して表にまとめてください" },
             {
@@ -771,16 +1100,25 @@ async function autoActivate() {
             }
         ];
 
+        const v12KnowledgePrompts = requiredPrompts.filter((p) =>
+            p.label === '📊 Author×モデル別 AI活用分析' || p.label === '🧑‍🔬 社内 Know-Who（知見マップ）分析'
+        );
+
         let updatedPrompts = false;
-        if (!rawPrompts) {
+        if (rawPrompts === null || rawPrompts === undefined) {
             currentPrompts = requiredPrompts;
             updatedPrompts = true;
+            await db.setSetting('MCP_QUICK_PROMPTS_V12_SEEDED', 'true');
         } else {
-            for (const rp of requiredPrompts) {
-                if (!currentPrompts.some(p => p.label === rp.label)) {
-                    currentPrompts.push(rp);
-                    updatedPrompts = true;
+            const v12Seeded = await db.getSetting('MCP_QUICK_PROMPTS_V12_SEEDED');
+            if (v12Seeded !== 'true') {
+                for (const kp of v12KnowledgePrompts) {
+                    if (!currentPrompts.some(p => p.label === kp.label)) {
+                        currentPrompts.push(kp);
+                        updatedPrompts = true;
+                    }
                 }
+                await db.setSetting('MCP_QUICK_PROMPTS_V12_SEEDED', 'true');
             }
         }
 

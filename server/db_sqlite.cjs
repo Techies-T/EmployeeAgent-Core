@@ -1,26 +1,160 @@
 const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
-
 const fs = require('fs');
+const crypto = require('crypto');
+
+const DEFAULT_TENANT_ID = '00000000-0000-4000-8000-000000000001';
+const DEFAULT_WORKSPACE_ID = '00000000-0000-4000-8000-000000000101';
+
 const dataDir = path.resolve(__dirname, '../data');
-const dbPath = fs.existsSync(dataDir)
-    ? path.join(dataDir, 'database.sqlite')
-    : path.resolve(__dirname, 'database.sqlite');
+const dbPath = process.env.SQLITE_DB_PATH
+    ? process.env.SQLITE_DB_PATH
+    : (fs.existsSync(dataDir)
+        ? path.join(dataDir, 'database.sqlite')
+        : path.resolve(__dirname, 'database.sqlite'));
+
+let resolveReady;
+const readyPromise = new Promise((resolve) => {
+    resolveReady = resolve;
+});
 
 const db = new sqlite3.Database(dbPath, (err) => {
     if (err) {
         console.error('Error opening database', err.message);
+        resolveReady(false);
     } else {
         console.log('Connected to the SQLite database.');
         // Use DELETE journal mode so single-file Docker bind mounts (database.sqlite) persist every write directly to the host file without losing data in ephemeral container -wal files
         db.serialize(() => {
-            db.run("PRAGMA wal_checkpoint(TRUNCATE);", () => {});
-            db.run("PRAGMA journal_mode = DELETE;", () => {});
-            db.run("PRAGMA synchronous = FULL;", () => {});
+            if (dbPath !== ':memory:') {
+                db.run("PRAGMA wal_checkpoint(TRUNCATE);", () => {});
+                db.run("PRAGMA journal_mode = DELETE;", () => {});
+                db.run("PRAGMA synchronous = FULL;", () => {});
+            }
         });
         initDb();
     }
 });
+
+db.dbType = 'sqlite';
+db.DEFAULT_TENANT_ID = DEFAULT_TENANT_ID;
+db.DEFAULT_WORKSPACE_ID = DEFAULT_WORKSPACE_ID;
+db.ready = readyPromise;
+
+// Serialized transaction queue so concurrent SQLite transactions never collide
+let sqliteTxChain = Promise.resolve();
+
+function normalizeSqliteSql(sql) {
+    // Allow PostgreSQL-style $1, $2 placeholders to work seamlessly in SQLite as ?
+    return String(sql).replace(/\$\d+/g, '?');
+}
+
+function createSqliteTxClient(poolRole = 'ea_app_role', rlsContext = {}) {
+    return {
+        dbType: 'sqlite',
+        poolRole,
+        rlsContext,
+        get(sql, params = []) {
+            return new Promise((resolve, reject) => {
+                db.get(normalizeSqliteSql(sql), params, (err, row) => {
+                    if (err) reject(err);
+                    else resolve(row || null);
+                });
+            });
+        },
+        all(sql, params = []) {
+            return new Promise((resolve, reject) => {
+                db.all(normalizeSqliteSql(sql), params, (err, rows) => {
+                    if (err) reject(err);
+                    else resolve(rows || []);
+                });
+            });
+        },
+        run(sql, params = []) {
+            return new Promise((resolve, reject) => {
+                db.run(normalizeSqliteSql(sql), params, function (err) {
+                    if (err) reject(err);
+                    else resolve({ lastID: this.lastID || 0, changes: this.changes || 0, rows: [] });
+                });
+            });
+        },
+        async query(sql, params = []) {
+            const trimmed = String(sql).trim();
+            if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed) || /\bRETURNING\b/i.test(trimmed)) {
+                const rows = await this.all(sql, params);
+                return { rows, rowCount: rows.length };
+            }
+            const res = await this.run(sql, params);
+            return { rows: [], rowCount: res.changes, lastID: res.lastID };
+        }
+    };
+}
+
+db.withRlsTransaction = function (poolRole, ctx, fn) {
+    if (typeof ctx === 'function') {
+        fn = ctx;
+        ctx = {};
+    }
+    const task = async () => {
+        const tx = createSqliteTxClient(poolRole || 'ea_app_role', ctx || {});
+        await tx.run('BEGIN IMMEDIATE TRANSACTION');
+        try {
+            const result = await fn(tx);
+            await tx.run('COMMIT');
+            return result;
+        } catch (err) {
+            try {
+                await tx.run('ROLLBACK');
+            } catch (_) {}
+            throw err;
+        }
+    };
+    const next = sqliteTxChain.then(task, task);
+    sqliteTxChain = next.catch(() => {});
+    return next;
+};
+
+db.withTransaction = function (fn) {
+    return db.withRlsTransaction('ea_app_role', {}, fn);
+};
+
+/**
+ * 本文中の「**対象モデル:** ...」からモデル名を正規化抽出（routes/knowledgeMcp.cjs の extractModelNameFromContent と同一ロジック）。
+ * 例: 'スキップ (Task1) / models/gemini-2.5-pro (Task2)' -> 'gemini-2.5-pro'。該当なしは 'manual'。
+ */
+function extractModelNameFromContent(content) {
+    if (!content || typeof content !== 'string') return 'manual';
+    const m = content.match(/(?:🤖\s*)?\*\*対象モデル:\*\*\s*([^\r\n]+)/);
+    if (!m) return 'manual';
+    const skip = /^(?:スキップ|skip|skipped|none|n\/a|na|なし|無し|未指定|不明|unknown|-|ー|—)$/i;
+    const segments = m[1].split(/\s+\/\s+|\s*[,、，;；]\s*|\s+\+\s+|\s*&\s*/);
+    for (let seg of segments) {
+        seg = seg.replace(/[（(][^）)]*[）)]/g, ' ').replace(/[`*_]/g, '').trim();
+        if (!seg) continue;
+        const tail = seg.split('/').pop().trim();
+        if (!tail || skip.test(tail) || skip.test(seg)) continue;
+        const firstToken = tail.split(/\s+/)[0];
+        if (!firstToken || skip.test(firstToken)) continue;
+        return firstToken.toLowerCase();
+    }
+    return 'manual';
+}
+
+function backfillKnowledgeModelNames() {
+    db.all("SELECT id, content FROM knowledge_articles WHERE model_name IS NULL OR model_name = ''", [], (err, rows) => {
+        if (err || !rows || rows.length === 0) return;
+        db.serialize(() => {
+            db.run("BEGIN TRANSACTION");
+            const stmt = db.prepare("UPDATE knowledge_articles SET model_name = ? WHERE id = ?");
+            rows.forEach(r => stmt.run([extractModelNameFromContent(r.content), r.id]));
+            stmt.finalize();
+            db.run("COMMIT", (e) => {
+                if (e) console.error('[DB] knowledge_articles model_name backfill failed:', e.message);
+                else console.log(`[DB] Backfilled model_name for ${rows.length} knowledge articles.`);
+            });
+        });
+    });
+}
 
 function initDb() {
     db.serialize(() => {
@@ -110,24 +244,107 @@ function initDb() {
     db.run("ALTER TABLE users ADD COLUMN last_active_at TEXT", (err) => {
         // Ignore error if column exists
     });
+    db.run("ALTER TABLE users ADD COLUMN user_uuid TEXT", () => {});
+    db.run(`ALTER TABLE users ADD COLUMN tenant_id TEXT DEFAULT '${DEFAULT_TENANT_ID}'`, () => {});
+    db.run("ALTER TABLE users ADD COLUMN status TEXT DEFAULT 'ACTIVE'", () => {});
+    db.run("ALTER TABLE users ADD COLUMN permission_boundary TEXT DEFAULT 'standard-user-boundary'", () => {});
+    db.run("ALTER TABLE users ADD COLUMN is_standing_admin INTEGER DEFAULT 0", () => {});
+
+    // Backfill user_uuid & tenant_id for existing SQLite users
+    db.all("SELECT id FROM users WHERE user_uuid IS NULL OR user_uuid = ''", [], (err, rows) => {
+        if (!err && Array.isArray(rows)) {
+            rows.forEach((r) => {
+                db.run("UPDATE users SET user_uuid = ?, tenant_id = COALESCE(tenant_id, ?) WHERE id = ?",
+                    [crypto.randomUUID(), DEFAULT_TENANT_ID, r.id], () => {});
+            });
+        }
+    });
+
+    // ZTA Tenants & Workspaces
+    db.run(`CREATE TABLE IF NOT EXISTS tenants (
+        tenant_id TEXT PRIMARY KEY,
+        slug TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        operation_mode TEXT NOT NULL DEFAULT 'solo' CHECK (operation_mode IN ('solo', 'enterprise_strict')),
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
+    db.run(
+        `INSERT OR IGNORE INTO tenants (tenant_id, slug, name, operation_mode) VALUES (?, 'default', 'Default Tenant', 'solo')`,
+        [DEFAULT_TENANT_ID]
+    );
+
+    db.run(`CREATE TABLE IF NOT EXISTS workspaces (
+        workspace_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        name TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (tenant_id, slug)
+    )`);
+    db.run(
+        `INSERT OR IGNORE INTO workspaces (workspace_id, tenant_id, slug, name) VALUES (?, ?, 'default', 'Default Workspace')`,
+        [DEFAULT_WORKSPACE_ID, DEFAULT_TENANT_ID]
+    );
 
     db.run(`CREATE TABLE IF NOT EXISTS user_passkeys (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL,
+        passkey_id TEXT UNIQUE,
+        tenant_id TEXT DEFAULT '${DEFAULT_TENANT_ID}',
+        user_id TEXT NOT NULL,
         credential_id TEXT UNIQUE,
-        public_key TEXT NOT NULL,
+        credential_id_hash TEXT,
+        public_key TEXT,
+        public_key_cose TEXT,
         algorithm INTEGER DEFAULT -7,
+        cose_alg INTEGER DEFAULT -7,
         sign_count INTEGER DEFAULT 0,
         public_key_alg INTEGER DEFAULT -7,
         counter INTEGER DEFAULT 0,
-        transports TEXT,
+        aaguid TEXT DEFAULT '00000000-0000-0000-0000-000000000000',
+        transports TEXT DEFAULT '[]',
+        backup_eligible INTEGER DEFAULT 0,
+        backup_state INTEGER DEFAULT 0,
+        attestation_format TEXT DEFAULT 'none',
+        attestation_verified INTEGER DEFAULT 0,
         device_name TEXT,
+        device_label TEXT DEFAULT 'Passkey',
+        os_info TEXT DEFAULT 'unknown',
+        is_breakglass_key INTEGER DEFAULT 0,
+        status TEXT DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REVOKED', 'FROZEN_CLONE_SUSPECTED')),
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-        last_used_at DATETIME
+        last_used_at DATETIME,
+        last_used_ip TEXT,
+        dormant_notified_at DATETIME,
+        frozen_at DATETIME,
+        revoked_at DATETIME,
+        revoked_by TEXT,
+        revoke_reason TEXT
     )`);
     db.run("ALTER TABLE user_passkeys ADD COLUMN credential_id TEXT", () => {});
     db.run("ALTER TABLE user_passkeys ADD COLUMN algorithm INTEGER DEFAULT -7", () => {});
     db.run("ALTER TABLE user_passkeys ADD COLUMN sign_count INTEGER DEFAULT 0", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN passkey_id TEXT", () => {});
+    db.run(`ALTER TABLE user_passkeys ADD COLUMN tenant_id TEXT DEFAULT '${DEFAULT_TENANT_ID}'`, () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN credential_id_hash TEXT", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN public_key_cose TEXT", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN cose_alg INTEGER DEFAULT -7", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN aaguid TEXT DEFAULT '00000000-0000-0000-0000-000000000000'", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN backup_eligible INTEGER DEFAULT 0", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN backup_state INTEGER DEFAULT 0", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN attestation_format TEXT DEFAULT 'none'", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN attestation_verified INTEGER DEFAULT 0", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN device_label TEXT DEFAULT 'Passkey'", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN os_info TEXT DEFAULT 'unknown'", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN is_breakglass_key INTEGER DEFAULT 0", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN status TEXT DEFAULT 'ACTIVE'", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN last_used_ip TEXT", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN dormant_notified_at DATETIME", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN frozen_at DATETIME", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN revoked_at DATETIME", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN revoked_by TEXT", () => {});
+    db.run("ALTER TABLE user_passkeys ADD COLUMN revoke_reason TEXT", () => {});
 
     db.run(`CREATE TABLE IF NOT EXISTS deep_research_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -258,6 +475,7 @@ function initDb() {
         input_tokens INTEGER DEFAULT 0,
         output_tokens INTEGER DEFAULT 0,
         pod_id TEXT,
+        model_name TEXT,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY(author_id) REFERENCES users(id)
@@ -279,6 +497,12 @@ function initDb() {
         // Ignore error if column exists
     });
 
+    // Migration: knowledge_articles.model_name (Author x モデル別集計用) ＋ 既存記事の自動バックフィル
+    db.run("ALTER TABLE knowledge_articles ADD COLUMN model_name TEXT", (err) => {
+        // Ignore error if column exists
+        backfillKnowledgeModelNames();
+    });
+
     // External Skills
     db.run(`CREATE TABLE IF NOT EXISTS skills (
         id TEXT PRIMARY KEY,
@@ -297,9 +521,15 @@ function initDb() {
         token_url TEXT,
         client_id TEXT,
         client_secret TEXT,
+        connection_mode TEXT DEFAULT 'zta_gateway',
+        domain_key TEXT DEFAULT '',
+        workspace_id TEXT DEFAULT '00000000-0000-4000-8000-000000000101',
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`);
+    db.run("ALTER TABLE mcp_servers ADD COLUMN connection_mode TEXT DEFAULT 'zta_gateway'", () => {});
+    db.run("ALTER TABLE mcp_servers ADD COLUMN workspace_id TEXT DEFAULT '00000000-0000-4000-8000-000000000101'", () => {});
+    db.run("ALTER TABLE mcp_servers ADD COLUMN domain_key TEXT DEFAULT ''", () => {});
     db.run("UPDATE mcp_servers SET endpoint_url = REPLACE(endpoint_url, 'https://localhost', 'http://localhost'), token_url = REPLACE(token_url, 'https://localhost', 'http://localhost') WHERE endpoint_url LIKE 'https://localhost%'");
 
     // MCP Tasks (SEP-2663 Async Stateless Tasks)
@@ -371,9 +601,454 @@ function initDb() {
         // Ignore error if column exists
     });
 
+    // ========================================================================
+    // ZTA Chapter 5 (IAM / Change Role / JIT / PDP) + Chapter 6 (Audit WORM) +
+    // Chapter 7 (Passkey / Sessions / Recovery) Equivalent SQLite Schema & Triggers
+    // ========================================================================
+
+    // Chapter 7: Passkey & Session Tables
+    db.run(`CREATE TABLE IF NOT EXISTS tenant_passkey_policies (
+        tenant_id TEXT PRIMARY KEY,
+        enforce_passkey_login INTEGER NOT NULL DEFAULT 0,
+        enforce_passkey_reauth INTEGER NOT NULL DEFAULT 0,
+        allowed_auth_methods TEXT NOT NULL DEFAULT '["webauthn_passkey","totp_mfa","password_fallback"]',
+        require_device_bound_control_roles INTEGER NOT NULL DEFAULT 1,
+        require_device_bound_all INTEGER NOT NULL DEFAULT 0,
+        reauth_ttl_seconds INTEGER NOT NULL DEFAULT 60 CHECK (reauth_ttl_seconds BETWEEN 60 AND 120),
+        challenge_ttl_seconds INTEGER NOT NULL DEFAULT 180 CHECK (challenge_ttl_seconds BETWEEN 120 AND 300),
+        dormant_revoke_days INTEGER NOT NULL DEFAULT 90 CHECK (dormant_revoke_days BETWEEN 30 AND 365),
+        dormant_notify_before_days INTEGER NOT NULL DEFAULT 14 CHECK (dormant_notify_before_days BETWEEN 1 AND 30 AND dormant_notify_before_days < dormant_revoke_days),
+        recovery_cooldown_minutes INTEGER NOT NULL DEFAULT 15 CHECK (recovery_cooldown_minutes BETWEEN 0 AND 1440),
+        enforce_aaguid_allowlist INTEGER NOT NULL DEFAULT 0,
+        allowed_aaguids TEXT NOT NULL DEFAULT '[]',
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_by TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000'
+    )`);
+    db.run(
+        `INSERT OR IGNORE INTO tenant_passkey_policies (tenant_id, updated_by) VALUES (?, '00000000-0000-0000-0000-000000000000')`,
+        [DEFAULT_TENANT_ID]
+    );
+
+    db.run(`CREATE TABLE IF NOT EXISTS webauthn_challenges (
+        challenge_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        workspace_id TEXT NULL,
+        actor_id TEXT NULL,
+        preauth_session_hash TEXT NULL,
+        ceremony_type TEXT NOT NULL CHECK (ceremony_type IN ('registration', 'authentication', 'reauth')),
+        challenge TEXT NOT NULL,
+        intent TEXT NULL,
+        target_role_or_lease_id TEXT NULL,
+        grantee_user_id TEXT NULL,
+        context_nonce TEXT NULL,
+        required_device_bound INTEGER NOT NULL DEFAULT 0,
+        verified_at DATETIME NULL,
+        expires_at DATETIME NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
+    db.run("ALTER TABLE webauthn_challenges ADD COLUMN verified_at DATETIME NULL", () => {});
+    db.run("CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires ON webauthn_challenges (expires_at)");
+
+    db.run(`CREATE TABLE IF NOT EXISTS auth_session_families (
+        family_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        passkey_id TEXT NULL,
+        bound_device_jwk_thumbprint TEXT NULL,
+        ip_subnet TEXT NOT NULL,
+        asn INTEGER NULL,
+        user_agent_hash TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REVOKED', 'COMPROMISED')),
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        last_rotated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        revoked_at DATETIME NULL
+    )`);
+
+    db.run(`CREATE TABLE IF NOT EXISTS auth_refresh_tokens (
+        token_id TEXT PRIMARY KEY,
+        family_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        parent_token_id TEXT NULL,
+        status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'ROTATED', 'REVOKED', 'COMPROMISED')),
+        expires_at DATETIME NOT NULL,
+        used_at DATETIME NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
+
+    db.run(`CREATE TABLE IF NOT EXISTS passkey_recovery_tokens (
+        token_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        target_user_id TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        issued_by TEXT NOT NULL,
+        second_approved_by TEXT NULL,
+        oob_verification_ticket TEXT NOT NULL,
+        bound_client_hash TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'PENDING_APPROVAL' CHECK (status IN ('PENDING_APPROVAL', 'ACTIVE', 'CONSUMED', 'REVOKED', 'EXPIRED')),
+        approval_expires_at DATETIME NULL,
+        usable_after DATETIME NOT NULL,
+        expires_at DATETIME NOT NULL,
+        consumed_at DATETIME NULL,
+        enroll_session_id TEXT NULL UNIQUE,
+        enroll_expires_at DATETIME NULL,
+        enroll_consumed_at DATETIME NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        CHECK (issued_by <> target_user_id),
+        CHECK (second_approved_by IS NULL OR (second_approved_by <> issued_by AND second_approved_by <> target_user_id))
+    )`);
+    db.run("ALTER TABLE passkey_recovery_tokens ADD COLUMN enroll_consumed_at DATETIME NULL", () => {});
+
+    db.run(`CREATE TABLE IF NOT EXISTS approval_requests (
+        approval_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        intent TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        requested_by TEXT NOT NULL,
+        approved_by TEXT NOT NULL,
+        approver_role TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'APPROVED' CHECK (status IN ('APPROVED', 'CONSUMED', 'REVOKED', 'EXPIRED')),
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        expires_at DATETIME NOT NULL,
+        consumed_at DATETIME NULL,
+        CHECK (requested_by <> approved_by)
+    )`);
+
+    // Chapter 7 SQLite immutability triggers
+    db.run(`CREATE TRIGGER IF NOT EXISTS trg_sqlite_user_passkeys_no_delete
+        BEFORE DELETE ON user_passkeys
+        BEGIN
+            SELECT RAISE(ABORT, 'Physical DELETE on user_passkeys is prohibited; set status = REVOKED instead');
+        END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS trg_sqlite_user_passkeys_immutable
+        BEFORE UPDATE ON user_passkeys
+        WHEN (OLD.status = 'FROZEN_CLONE_SUSPECTED' AND NEW.status = 'ACTIVE')
+          OR (OLD.status = 'REVOKED' AND NEW.status <> 'REVOKED')
+          OR (OLD.sign_count > 0 AND NEW.sign_count < OLD.sign_count)
+          OR (OLD.backup_eligible IS NOT NULL AND NEW.backup_eligible <> OLD.backup_eligible)
+          OR (OLD.attestation_verified IS NOT NULL AND NEW.attestation_verified <> OLD.attestation_verified)
+        BEGIN
+            SELECT RAISE(ABORT, 'Immutable passkey attributes or status transition prohibited');
+        END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS trg_sqlite_session_families_no_delete
+        BEFORE DELETE ON auth_session_families
+        BEGIN
+            SELECT RAISE(ABORT, 'Physical DELETE on auth_session_families is prohibited');
+        END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS trg_sqlite_session_families_immutable
+        BEFORE UPDATE ON auth_session_families
+        WHEN (OLD.status IN ('REVOKED', 'COMPROMISED') AND NEW.status = 'ACTIVE')
+          OR NEW.user_id <> OLD.user_id
+          OR NEW.tenant_id <> OLD.tenant_id
+          OR NEW.ip_subnet <> OLD.ip_subnet
+          OR NEW.user_agent_hash <> OLD.user_agent_hash
+          OR COALESCE(NEW.bound_device_jwk_thumbprint, '') <> COALESCE(OLD.bound_device_jwk_thumbprint, '')
+        BEGIN
+            SELECT RAISE(ABORT, 'Immutable session family binding columns or reactivation prohibited');
+        END`);
+
+    // Chapter 5: IAM / Change Role / JIT / PDP Tables
+    db.run(`CREATE TABLE IF NOT EXISTS pdp_domains (
+        domain_key TEXT PRIMARY KEY,
+        scope_type TEXT NOT NULL CHECK (scope_type IN ('tenant', 'workspace')),
+        description TEXT NOT NULL
+    )`);
+    db.run("INSERT OR IGNORE INTO pdp_domains (domain_key, scope_type, description) VALUES ('mcp', 'workspace', 'MCPサーバー接続・ツール権限ポリシー')");
+    db.run("INSERT OR IGNORE INTO pdp_domains (domain_key, scope_type, description) VALUES ('knowledge', 'workspace', 'ナレッジベース・RAG閲覧スコープポリシー')");
+    db.run("INSERT OR IGNORE INTO pdp_domains (domain_key, scope_type, description) VALUES ('iam', 'tenant', 'IAMロール・権限境界統制ポリシー')");
+    db.run("INSERT OR IGNORE INTO pdp_domains (domain_key, scope_type, description) VALUES ('system', 'tenant', 'テナント全体システム統制ポリシー')");
+
+    db.run(`CREATE TABLE IF NOT EXISTS permission_boundaries (
+        boundary_id TEXT PRIMARY KEY,
+        description TEXT NOT NULL,
+        allowed_roles TEXT NOT NULL DEFAULT '[]',
+        denied_actions TEXT NOT NULL DEFAULT '[]',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
+    db.run(`INSERT OR IGNORE INTO permission_boundaries (boundary_id, description, allowed_roles, denied_actions) VALUES
+        ('standard-user-boundary', '一般ユーザー上限', '["user"]', '["iam:*","pdp:*","audit:admin:*","breakglass:*"]'),
+        ('domain-admin-boundary', '実務ドメイン Admin 上限', '["user","mcp-admin","mcp-pdp-editor","knowledge-admin","knowledge-pdp-editor"]', '["iam:*","breakglass:*"]'),
+        ('control-admin-boundary', '統制系管理者上限', '["user","iam-admin","pdp-admin","audit-admin","mcp-admin","mcp-pdp-editor","knowledge-admin","knowledge-pdp-editor"]', '["breakglass:*"]'),
+        ('breakglass-boundary', '緊急 Break-Glass 上限', '["user","root-breakglass","iam-admin","pdp-admin","audit-admin","mcp-admin","mcp-pdp-editor","knowledge-admin","knowledge-pdp-editor"]', '[]')`);
+
+    db.run(`CREATE TABLE IF NOT EXISTS jit_requests (
+        request_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        workspace_id TEXT NULL,
+        requested_by TEXT NOT NULL,
+        grantee_user_id TEXT NOT NULL,
+        target_role TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        requested_ttl_minutes INTEGER NOT NULL CHECK (requested_ttl_minutes BETWEEN 5 AND 120),
+        reason TEXT NOT NULL CHECK (length(trim(reason)) >= 10),
+        status TEXT NOT NULL CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED', 'EXPIRED')),
+        decided_by TEXT NULL,
+        decided_at DATETIME NULL,
+        decision_comment TEXT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
+
+    db.run(`CREATE TABLE IF NOT EXISTS jit_leases (
+        lease_id TEXT PRIMARY KEY,
+        request_id TEXT NULL,
+        tenant_id TEXT NOT NULL,
+        workspace_id TEXT NULL,
+        grantee_user_id TEXT NOT NULL,
+        target_role TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        grant_type TEXT NOT NULL CHECK (grant_type IN ('REQUEST', 'PUSH')),
+        requested_by TEXT NOT NULL,
+        approved_by TEXT NOT NULL,
+        approval_method TEXT NOT NULL CHECK (approval_method IN ('peer_approval', 'self_reauth', 'push_grant')),
+        operation_mode TEXT NOT NULL CHECK (operation_mode IN ('solo', 'enterprise_strict')),
+        reason TEXT NOT NULL CHECK (length(trim(reason)) >= 10),
+        status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'REVOKED', 'EXPIRED')),
+        issued_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        expires_at DATETIME NOT NULL,
+        revoked_at DATETIME NULL,
+        CHECK (
+            (operation_mode = 'solo' AND approval_method = 'self_reauth' AND approved_by = grantee_user_id)
+            OR (
+                operation_mode = 'enterprise_strict'
+                AND (
+                    (grant_type = 'REQUEST' AND approval_method = 'peer_approval' AND request_id IS NOT NULL
+                        AND approved_by <> requested_by AND approved_by <> grantee_user_id)
+                    OR (grant_type = 'PUSH' AND approval_method = 'push_grant' AND request_id IS NULL
+                        AND approved_by <> grantee_user_id)
+                )
+            )
+        )
+    )`);
+
+    db.run(`CREATE TRIGGER IF NOT EXISTS trg_sqlite_jit_leases_no_delete
+        BEFORE DELETE ON jit_leases
+        BEGIN
+            SELECT RAISE(ABORT, 'jit_leases is immutable; DELETE is prohibited');
+        END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS trg_sqlite_jit_leases_immutable
+        BEFORE UPDATE ON jit_leases
+        WHEN OLD.status <> 'ACTIVE'
+          OR NEW.status NOT IN ('REVOKED', 'EXPIRED')
+          OR NEW.expires_at <> OLD.expires_at
+          OR NEW.issued_at <> OLD.issued_at
+          OR NEW.approved_by <> OLD.approved_by
+          OR NEW.domain <> OLD.domain
+          OR NEW.grantee_user_id <> OLD.grantee_user_id
+        BEGIN
+            SELECT RAISE(ABORT, 'Only status and revoked_at may be updated on jit_leases');
+        END`);
+
+    db.run(`CREATE TABLE IF NOT EXISTS user_assumeable_roles (
+        assignment_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        role_id TEXT NOT NULL,
+        assigned_by TEXT NOT NULL,
+        second_approved_by TEXT NULL,
+        effective_after DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (tenant_id, user_id, role_id),
+        CHECK (user_id <> assigned_by)
+    )`);
+
+    db.run(`CREATE TABLE IF NOT EXISTS active_role_sessions (
+        role_session_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        workspace_id TEXT NULL,
+        actor_id TEXT NOT NULL,
+        assumed_role TEXT NOT NULL,
+        passkey_id TEXT NULL,
+        status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'REVOKED', 'EXPIRED')),
+        issued_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        expires_at DATETIME NOT NULL,
+        revoked_at DATETIME NULL,
+        revoked_reason TEXT NULL
+    )`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS trg_sqlite_role_sessions_no_delete
+        BEFORE DELETE ON active_role_sessions
+        BEGIN
+            SELECT RAISE(ABORT, 'active_role_sessions is immutable; DELETE is prohibited');
+        END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS trg_sqlite_role_sessions_immutable
+        BEFORE UPDATE ON active_role_sessions
+        WHEN OLD.status <> 'ACTIVE'
+          OR NEW.status NOT IN ('REVOKED', 'EXPIRED')
+          OR NEW.assumed_role <> OLD.assumed_role
+          OR NEW.expires_at <> OLD.expires_at
+          OR NEW.actor_id <> OLD.actor_id
+        BEGIN
+            SELECT RAISE(ABORT, 'Only status, revoked_at, and revoked_reason may be updated on active_role_sessions');
+        END`);
+
+    db.run(`CREATE TABLE IF NOT EXISTS pdp_policies (
+        policy_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        workspace_id TEXT NULL,
+        policy_key TEXT NOT NULL,
+        policy_document TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+        updated_by TEXT NOT NULL,
+        jit_lease_id TEXT NULL,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (tenant_id, domain, workspace_id, policy_key)
+    )`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS trg_sqlite_pdp_policies_invariants
+        BEFORE UPDATE ON pdp_policies
+        WHEN NEW.policy_id <> OLD.policy_id
+          OR NEW.tenant_id <> OLD.tenant_id
+          OR NEW.domain <> OLD.domain
+          OR COALESCE(NEW.workspace_id, '') <> COALESCE(OLD.workspace_id, '')
+          OR NEW.version <> OLD.version + 1
+        BEGIN
+            SELECT RAISE(ABORT, 'pdp_policies namespace is immutable and version must increment by +1');
+        END`);
+
+    // U-08 / R-U7: 初期サンプルポリシーシード（未登録時のみ mcp / knowledge 各 1 件＋v1 スナップショット）
+    db.get(`SELECT COUNT(*) AS cnt FROM pdp_policies WHERE tenant_id = ?`, [DEFAULT_TENANT_ID], (cntErr, row) => {
+        if (!cntErr && row && Number(row.cnt) === 0) {
+            const seedPolicies = [
+                {
+                    policy_id: '00000000-0000-4000-8000-000000000201',
+                    history_id: '00000000-0000-4000-8000-000000000301',
+                    domain: 'mcp',
+                    policy_key: 'default-mcp-access',
+                    doc: JSON.stringify({
+                        effect: 'ALLOW',
+                        actions: ['mcp:tool_invoke', 'mcp:read'],
+                        resources: ['workspace:default/*'],
+                        description: 'デフォルトワークスペース向け MCP 基本アクセス制御ポリシー'
+                    })
+                },
+                {
+                    policy_id: '00000000-0000-4000-8000-000000000202',
+                    history_id: '00000000-0000-4000-8000-000000000302',
+                    domain: 'knowledge',
+                    policy_key: 'default-knowledge-access',
+                    doc: JSON.stringify({
+                        effect: 'ALLOW',
+                        actions: ['knowledge:read', 'knowledge:search'],
+                        resources: ['workspace:default/*'],
+                        description: 'デフォルトワークスペース向けナレッジ閲覧ポリシー'
+                    })
+                }
+            ];
+            for (const sp of seedPolicies) {
+                db.run(
+                    `INSERT OR IGNORE INTO pdp_policies (
+                        policy_id, tenant_id, domain, workspace_id, policy_key, policy_document, version, updated_by
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)`,
+                    [sp.policy_id, DEFAULT_TENANT_ID, sp.domain, DEFAULT_WORKSPACE_ID, sp.policy_key, sp.doc, '00000000-0000-4000-8000-000000000000']
+                );
+                db.run(
+                    `INSERT OR IGNORE INTO pdp_policy_versions (
+                        history_id, policy_id, tenant_id, domain, workspace_id, version, policy_document, change_type, changed_by, reason
+                    ) VALUES (?, ?, ?, ?, ?, 1, ?, 'CREATE', ?, ?)`,
+                    [sp.history_id, sp.policy_id, DEFAULT_TENANT_ID, sp.domain, DEFAULT_WORKSPACE_ID, sp.doc, '00000000-0000-4000-8000-000000000000', 'Initial default PDP policy seed']
+                );
+            }
+        }
+    });
+
+    db.run(`CREATE TABLE IF NOT EXISTS pdp_policy_versions (
+        history_id TEXT PRIMARY KEY,
+        policy_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        workspace_id TEXT NULL,
+        version INTEGER NOT NULL,
+        policy_document TEXT NOT NULL,
+        change_type TEXT NOT NULL CHECK (change_type IN ('CREATE', 'UPDATE', 'DELETE', 'ROLLBACK')),
+        changed_by TEXT NOT NULL,
+        jit_lease_id TEXT NULL,
+        reason TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (policy_id, version)
+    )`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS trg_sqlite_pdp_history_no_update
+        BEFORE UPDATE ON pdp_policy_versions
+        BEGIN
+            SELECT RAISE(ABORT, 'pdp_policy_versions is append-only; UPDATE is prohibited');
+        END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS trg_sqlite_pdp_history_no_delete
+        BEFORE DELETE ON pdp_policy_versions
+        BEGIN
+            SELECT RAISE(ABORT, 'pdp_policy_versions is append-only; DELETE is prohibited');
+        END`);
+
+    // Chapter 6: Audit WORM & Hash Chain Tables
+    db.run(`CREATE TABLE IF NOT EXISTS audit_tenant_chains (
+        tenant_id TEXT PRIMARY KEY,
+        last_seq INTEGER NOT NULL DEFAULT 0,
+        last_hash TEXT NOT NULL,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
+
+    db.run(`CREATE TABLE IF NOT EXISTS audit_logs (
+        event_id TEXT PRIMARY KEY,
+        tenant_seq INTEGER NOT NULL,
+        timestamp TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        workspace_id TEXT NULL,
+        actor_id TEXT NOT NULL,
+        actor_role TEXT NOT NULL,
+        assumed_role TEXT NULL,
+        role_session_id TEXT NULL,
+        jit_lease_id TEXT NULL,
+        approved_by TEXT NULL,
+        approval_method TEXT NULL,
+        operation_mode TEXT NOT NULL CHECK (operation_mode IN ('solo', 'enterprise_strict')),
+        reason TEXT NULL,
+        domain TEXT NOT NULL,
+        resource_type TEXT NOT NULL,
+        resource_id TEXT NULL,
+        action TEXT NOT NULL,
+        decision TEXT NOT NULL CHECK (decision IN ('ALLOW', 'DENY', 'ERROR')),
+        policy_version INTEGER NULL,
+        diff_before TEXT NULL,
+        diff_after TEXT NULL,
+        trace_id TEXT NOT NULL,
+        ip_address TEXT NOT NULL,
+        user_agent TEXT NOT NULL,
+        prev_hash TEXT NOT NULL,
+        integrity_hash TEXT NOT NULL,
+        UNIQUE (tenant_id, tenant_seq),
+        UNIQUE (tenant_id, prev_hash)
+    )`);
+    db.run("CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_domain_ts ON audit_logs (tenant_id, domain, timestamp DESC)");
+    db.run("CREATE INDEX IF NOT EXISTS idx_audit_logs_trace_id ON audit_logs (trace_id)");
+    db.run("CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_ts ON audit_logs (tenant_id, actor_id, timestamp DESC)");
+
+    db.run(`CREATE TRIGGER IF NOT EXISTS trg_sqlite_audit_logs_no_update
+        BEFORE UPDATE ON audit_logs
+        BEGIN
+            SELECT RAISE(ABORT, 'WORM violation: audit_logs table is append-only (UPDATE is prohibited)');
+        END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS trg_sqlite_audit_logs_no_delete
+        BEFORE DELETE ON audit_logs
+        BEGIN
+            SELECT RAISE(ABORT, 'WORM violation: audit_logs table is append-only (DELETE is prohibited)');
+        END`);
+
+    db.run(`CREATE TABLE IF NOT EXISTS audit_anchor_checkpoints (
+        anchor_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        tenant_seq INTEGER NOT NULL,
+        head_hash TEXT NOT NULL,
+        anchored_at TEXT NOT NULL,
+        key_id TEXT NOT NULL,
+        signature_b64 TEXT NOT NULL,
+        storage_uri TEXT NULL,
+        UNIQUE (tenant_id, tenant_seq)
+    )`);
+
     // Execute autoActivate only after all schema creation/migration statements in db.serialize have finished
     db.run("SELECT 1", () => {
-        autoActivate();
+        Promise.resolve(autoActivate())
+            .then(() => resolveReady(true))
+            .catch(() => resolveReady(true));
     });
     }); // End db.serialize
 }
@@ -633,28 +1308,35 @@ async function autoActivate() {
         });
         console.log("DEBUG: kbMcpCount fetched:", kbMcpCount);
 
+        // N-C1: 既存のハードコード済み組み込み MCP クレデンシャル（macos-ui-internal-client）を安全に無効化
+        await new Promise((resolve) => {
+            db.run(
+                `UPDATE mcp_servers
+                    SET client_id = NULL,
+                        client_secret = NULL,
+                        token_url = NULL,
+                        connection_mode = 'builtin_local'
+                  WHERE client_id = 'macos-ui-internal-client'`,
+                [],
+                () => resolve()
+            );
+        });
+
         if (kbMcpCount === 0) {
-            console.log('DEBUG: Registering Knowledge Base MCP Server with ZTA credentials...');
+            console.log('DEBUG: Registering Knowledge Base MCP Server (builtin_local, no static seed secret)...');
             
             const domain = process.env.DOMAIN_NAME || 'localhost:8080';
             const isLocalhost = domain.includes('localhost') || domain.includes('127.0.0.1');
             const protocol = isLocalhost ? 'http' : 'https';
             
             const endpointUrl = `${protocol}://${domain}/api/mcp/knowledge/sse`;
-            const tokenUrl = `${protocol}://${domain}/api/auth/token-exchange`;
 
-            const clientId = 'macos-ui-internal-client';
-            const rawSecret = process.env.DB_ENCRYPTION_KEY || 'development-encryption-key-123456';
-            
-            // Import encrypt function dynamically to prevent circular dependencies
-            const { encrypt } = require('./crypto.cjs');
-            const encryptedSecret = encrypt(rawSecret);
-
-            db.run(`INSERT INTO mcp_servers (name, endpoint_url, token_url, client_id, client_secret) VALUES (?, ?, ?, ?, ?)`,
-                ['Knowledge Base MCP (Built-in)', endpointUrl, tokenUrl, clientId, encryptedSecret],
+            db.run(
+                `INSERT INTO mcp_servers (name, endpoint_url, token_url, client_id, client_secret, connection_mode, domain_key) VALUES (?, ?, NULL, NULL, NULL, 'builtin_local', 'knowledge')`,
+                ['Knowledge Base MCP (Built-in)', endpointUrl],
                 (err) => {
                     if (err) console.error('Failed to register Knowledge Base MCP Server', err);
-                    else console.log('DEBUG: Knowledge Base MCP Server registered successfully with ZTA A2A Auth.');
+                    else console.log('DEBUG: Knowledge Base MCP Server registered successfully (builtin_local).');
                 }
             );
         }
@@ -670,26 +1352,20 @@ async function autoActivate() {
         console.log("DEBUG: gemmaMcpCount fetched:", gemmaMcpCount);
 
         if (gemmaMcpCount === 0) {
-            console.log('DEBUG: Registering Gemma 4 Local MCP Server with ZTA credentials...');
+            console.log('DEBUG: Registering Gemma 4 Local MCP Server (builtin_local, no static seed secret)...');
             
             const domain = process.env.DOMAIN_NAME || 'localhost:8080';
             const isLocalhost = domain.includes('localhost') || domain.includes('127.0.0.1');
             const protocol = isLocalhost ? 'http' : 'https';
             
             const endpointUrl = `${protocol}://${domain}/api/mcp/gemma/sse`;
-            const tokenUrl = `${protocol}://${domain}/api/auth/token-exchange`;
 
-            const clientId = 'macos-ui-internal-client';
-            const rawSecret = process.env.DB_ENCRYPTION_KEY || 'development-encryption-key-123456';
-            
-            const { encrypt } = require('./crypto.cjs');
-            const encryptedSecret = encrypt(rawSecret);
-
-            db.run(`INSERT INTO mcp_servers (name, endpoint_url, token_url, client_id, client_secret) VALUES (?, ?, ?, ?, ?)`,
-                ['Gemma 4 Local MCP (Built-in)', endpointUrl, tokenUrl, clientId, encryptedSecret],
+            db.run(
+                `INSERT INTO mcp_servers (name, endpoint_url, token_url, client_id, client_secret, connection_mode, domain_key) VALUES (?, ?, NULL, NULL, NULL, 'builtin_local', 'gemma')`,
+                ['Gemma 4 Local MCP (Built-in)', endpointUrl],
                 (err) => {
                     if (err) console.error('Failed to register Gemma 4 Local MCP Server', err);
-                    else console.log('DEBUG: Gemma 4 Local MCP Server registered successfully with ZTA A2A Auth.');
+                    else console.log('DEBUG: Gemma 4 Local MCP Server registered successfully (builtin_local).');
                 }
             );
         }
@@ -761,6 +1437,14 @@ async function autoActivate() {
             { label: "Authorごとの月別投稿数", prompt: "ナレッジベースのAuthorごとの月別投稿数を教えてください" },
             { label: "記事トークン数", prompt: "ナレッジベースの記事ごとのトークン数を教えてください" },
             { label: "トークン数のクロス集計", prompt: "月別と著者別のインプットトークンとアウトプットトークンをクロス集計して表にして" },
+            {
+                label: "📊 Author×モデル別 AI活用分析",
+                prompt: "ナレッジベースMCP（get_ai_usage_by_author_and_model）を使って、Author別×AIモデル別の記事作成数とInput/Outputトークン数のクロス集計を取得し、誰がどのモデルをどれだけ活用しているか一目でわかるインタラクティブなHTMLダッシュボードを作成してください。"
+            },
+            {
+                label: "🧑‍🔬 社内 Know-Who（知見マップ）分析",
+                prompt: "ナレッジベースMCP（analyze_know_who）を使って、社内の誰がどのような専門知見・トピックに強いか（Know-Who分析、部門Pod別の強み、属人化トピック）を分析し、インタラクティブなタレント知見マップHTMLダッシュボードを作成してください。"
+            },
             { label: "AppRunnerメトリクス", prompt: "AppRunnerの最新メトリクスを教えてください" },
             { label: "Docker一覧", prompt: "Dockerのコンテナ一覧を取得して表にまとめてください" },
             {
@@ -781,16 +1465,25 @@ async function autoActivate() {
             }
         ];
 
+        const v12KnowledgePrompts = requiredPrompts.filter((p) =>
+            p.label === '📊 Author×モデル別 AI活用分析' || p.label === '🧑‍🔬 社内 Know-Who（知見マップ）分析'
+        );
+
         let updatedPrompts = false;
-        if (!rawPrompts) {
+        if (rawPrompts === null || rawPrompts === undefined) {
             currentPrompts = requiredPrompts;
             updatedPrompts = true;
+            await db.setSetting('MCP_QUICK_PROMPTS_V12_SEEDED', 'true');
         } else {
-            for (const rp of requiredPrompts) {
-                if (!currentPrompts.some(p => p.label === rp.label)) {
-                    currentPrompts.push(rp);
-                    updatedPrompts = true;
+            const v12Seeded = await db.getSetting('MCP_QUICK_PROMPTS_V12_SEEDED');
+            if (v12Seeded !== 'true') {
+                for (const kp of v12KnowledgePrompts) {
+                    if (!currentPrompts.some(p => p.label === kp.label)) {
+                        currentPrompts.push(kp);
+                        updatedPrompts = true;
+                    }
                 }
+                await db.setSetting('MCP_QUICK_PROMPTS_V12_SEEDED', 'true');
             }
         }
 

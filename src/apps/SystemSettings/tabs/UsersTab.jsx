@@ -1,5 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import AvatarCreatorModal from '../../../components/AvatarCreatorModal';
+import ReauthPasskeyModal from '../../../components/ReauthPasskeyModal';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const LANGUAGES = [
     { code: 'ja', label: '日本語', flag: '🇯🇵' },
@@ -14,6 +16,20 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
     const [selectedRolesToAdd, setSelectedRolesToAdd] = useState({});
     const [isAvatarModalOpen, setIsAvatarModalOpen] = useState(false);
     const [userLang, setUserLang] = useState(user?.native_language || 'ja');
+
+    // ZTA Assumeable Roles 管理パネル (U-01 / U-34)
+    const [iamRolesCatalog, setIamRolesCatalog] = useState([]);
+    const [selectedTargetUuid, setSelectedTargetUuid] = useState('');
+    const [targetAssumeableRoles, setTargetAssumeableRoles] = useState([]);
+    const [assignRoleId, setAssignRoleId] = useState('');
+    const [assignApprovalId, setAssignApprovalId] = useState('');
+    const [assignReason, setAssignReason] = useState('');
+    const [iamPanelStatus, setIamPanelStatus] = useState(null);
+    const [iamPanelError, setIamPanelError] = useState(null);
+    const [pendingReauth, setPendingReauth] = useState(null);
+
+    const canManageIamRoles = ['iam-admin', 'root-breakglass'].includes(user?.assumed_role)
+        || (hasAction && hasAction('action:manage_roles'));
 
     useEffect(() => {
         if (user?.native_language) setUserLang(user.native_language);
@@ -46,14 +62,16 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
             }
         } catch (e) {
             console.error("Failed to download avatar:", e);
-            window.open(avatarUrl, '_blank');
+            if (/^https:\/\//i.test(avatarUrl)) {
+                window.open(avatarUrl, '_blank', 'noopener,noreferrer');
+            }
         }
     };
 
     const handleUpdateMyLanguage = async (lang) => {
         setUserLang(lang);
         try {
-            await fetch('/api/users/me/language', {
+            await privilegedFetch('/api/users/me/language', {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ native_language: lang })
@@ -66,7 +84,7 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
     const handleUserLanguageChange = async (userId, lang) => {
         setUsersList(usersList.map(u => u.id === userId ? { ...u, native_language: lang } : u));
         try {
-            await fetch(`/api/users/${userId}/language`, {
+            await privilegedFetch(`/api/users/${encodeURIComponent(userId)}/language`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ native_language: lang })
@@ -76,36 +94,145 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
         }
     };
 
-    console.log("UsersTab render! User:", user);
-    console.log("UsersTab hasAction('action:manage_users'):", hasAction ? hasAction('action:manage_users') : 'undefined');
-
     async function fetchUsersList() {
         try {
-            const res = await fetch('/api/users');
+            const res = await privilegedFetch('/api/users');
             if (res.ok) setUsersList(await res.json());
         } catch (e) { console.error(e); }
     }
 
     async function fetchInvitations() {
         try {
-            const res = await fetch('/api/invitations');
+            const res = await privilegedFetch('/api/invitations');
             if (res.ok) setInvitations(await res.json());
         } catch (e) { console.error(e); }
     }
+
+    const fetchTargetAssumeableRoles = useCallback(async (targetUuid) => {
+        if (!targetUuid) {
+            setTargetAssumeableRoles([]);
+            return;
+        }
+        try {
+            const res = await privilegedFetch(`/api/iam/users/${encodeURIComponent(targetUuid)}/assumeable-roles`);
+            if (res.ok) {
+                const data = await res.json();
+                setTargetAssumeableRoles(Array.isArray(data.assumeable_roles) ? data.assumeable_roles : []);
+            }
+        } catch (e) { console.error(e); }
+    }, []);
 
     useEffect(() => {
         if (hasAction && (hasAction('action:manage_users') || hasAction('action:invite_users'))) {
             fetchUsersList();
             fetchInvitations();
         }
-    }, [user]);
+        if (canManageIamRoles) {
+            privilegedFetch('/api/iam/roles')
+                .then((r) => (r.ok ? r.json() : null))
+                .then((d) => {
+                    if (d?.roles) {
+                        const list = Array.isArray(d.roles) ? d.roles : Object.values(d.roles);
+                        setIamRolesCatalog(list);
+                    }
+                })
+                .catch(() => {});
+        }
+    }, [user?.assumed_role, user?.role_session_id]);
+
+    useEffect(() => {
+        if (selectedTargetUuid && canManageIamRoles) {
+            fetchTargetAssumeableRoles(selectedTargetUuid);
+        }
+    }, [selectedTargetUuid, canManageIamRoles, fetchTargetAssumeableRoles, user?.assumed_role, user?.role_session_id]);
+
+    const handleAssignAssumeableRole = (e) => {
+        e.preventDefault();
+        setIamPanelError(null);
+        setIamPanelStatus(null);
+        if (!selectedTargetUuid || !assignRoleId) {
+            setIamPanelError('対象ユーザーと付与する管理ロールを選択してください。');
+            return;
+        }
+        setPendingReauth({
+            context: {
+                tenant_id: user?.tenant_id || null,
+                workspace_id: null,
+                actor_id: user?.user_uuid || user?.id || null,
+                intent: 'iam_control_assign',
+                target_role_or_lease_id: `${selectedTargetUuid}:${assignRoleId}`,
+                grantee_user_id: selectedTargetUuid,
+                require_device_bound: user?.operation_mode === 'enterprise_strict'
+            },
+            executeFn: async (reauthProof) => {
+                const res = await privilegedFetch(`/api/iam/users/${encodeURIComponent(selectedTargetUuid)}/assumeable-roles`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        role_id: assignRoleId,
+                        approval_id: assignApprovalId.trim() || undefined,
+                        reason: assignReason.trim() || `Assign ${assignRoleId}`,
+                        reauth_proof: reauthProof
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.message || data.error || '管理ロールの付与に失敗しました');
+                setAssignRoleId('');
+                setAssignApprovalId('');
+                setAssignReason('');
+                setIamPanelStatus(`管理ロール ${data.role_id || assignRoleId} を付与しました。`);
+                await fetchTargetAssumeableRoles(selectedTargetUuid);
+            }
+        });
+    };
+
+    const handleUnassignAssumeableRole = (roleId) => {
+        setIamPanelError(null);
+        setIamPanelStatus(null);
+        setPendingReauth({
+            context: {
+                tenant_id: user?.tenant_id || null,
+                workspace_id: null,
+                actor_id: user?.user_uuid || user?.id || null,
+                intent: 'iam_role_unassign',
+                target_role_or_lease_id: `${selectedTargetUuid}:${roleId}`,
+                grantee_user_id: selectedTargetUuid,
+                require_device_bound: user?.operation_mode === 'enterprise_strict'
+            },
+            executeFn: async (reauthProof) => {
+                const res = await privilegedFetch(`/api/iam/users/${encodeURIComponent(selectedTargetUuid)}/assumeable-roles/${encodeURIComponent(roleId)}`, {
+                    method: 'DELETE',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        reason: `Unassign ${roleId}`,
+                        reauth_proof: reauthProof
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.message || data.error || '管理ロールの剥奪に失敗しました');
+                setIamPanelStatus(`管理ロール ${roleId} を剥奪しました。`);
+                await fetchTargetAssumeableRoles(selectedTargetUuid);
+            }
+        });
+    };
+
+    const handleReauthVerified = async (reauthProof) => {
+        const action = pendingReauth;
+        setPendingReauth(null);
+        if (!action) return;
+        try {
+            await action.executeFn(reauthProof);
+        } catch (err) {
+            setIamPanelError(err.message || '操作に失敗しました');
+        }
+    };
 
 
 
     const handleInviteUser = async () => {
         if (!inviteEmail) return;
         try {
-            const res = await fetch('/api/invitations', {
+            const res = await privilegedFetch('/api/invitations', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ email: inviteEmail })
@@ -126,7 +253,7 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
         setUsersList(usersList.map(u => u.id === id ? { ...u, role: newRoleString } : u));
 
         try {
-            const res = await fetch(`/api/users/${id}/role`, {
+            const res = await privilegedFetch(`/api/users/${encodeURIComponent(id)}/role`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ role: newRoleString })
@@ -166,7 +293,7 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
 
     const handleCancelInvite = async (email) => {
         try {
-            const res = await fetch(`/api/invitations/${email}`, { method: 'DELETE' });
+            const res = await privilegedFetch(`/api/invitations/${encodeURIComponent(email)}`, { method: 'DELETE' });
             if (res.ok) fetchInvitations();
         } catch (e) { console.error(e); }
     };
@@ -174,7 +301,7 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
     const handleRemoveUser = async (id, email) => {
         if (!confirm(`Are you sure you want to remove user ${email}?`)) return;
         try {
-            const res = await fetch(`/api/users/${id}`, { method: 'DELETE' });
+            const res = await privilegedFetch(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
             if (res.ok) fetchUsersList();
         } catch (e) { console.error(e); }
     };
@@ -322,6 +449,9 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                                                 )}
                                             </div>
                                             <div className="text-sm opacity-60">{u.email}</div>
+                                            {u.user_uuid && (
+                                                <div className="text-[10px] font-mono opacity-50 select-all">UUID: {u.user_uuid}</div>
+                                            )}
                                         </div>
                                     </div>
                                     <div className="flex flex-col gap-2 w-72">
@@ -385,6 +515,113 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                         </div>
                     </div>
 
+                    {/* ZTA Assumeable Roles Panel (U-01) */}
+                    {canManageIamRoles && (
+                        <div className="bg-white/5 p-4 rounded-xl border border-white/10 space-y-4">
+                            <div>
+                                <h2 className="font-semibold text-base">管理ロール割当（Change Role 候補 / Assumeable Roles）</h2>
+                                <p className="text-xs opacity-70 mt-0.5">
+                                    対象ユーザーに Change Role で昇格可能な管理ロールを付与・剥奪します（自己付与禁止・Enterprise Strict 統制ロール時は 4-eyes 承認 ID 必須）。
+                                </p>
+                            </div>
+                            {iamPanelStatus && (
+                                <div className="p-2.5 rounded-lg bg-emerald-500/20 border border-emerald-500/30 text-emerald-200 text-xs font-medium">
+                                    {iamPanelStatus}
+                                </div>
+                            )}
+                            {iamPanelError && (
+                                <div className="p-2.5 rounded-lg bg-rose-500/20 border border-rose-500/30 text-rose-200 text-xs font-medium">
+                                    {iamPanelError}
+                                </div>
+                            )}
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                <div>
+                                    <label className="block text-xs opacity-70 mb-1">対象ユーザー</label>
+                                    <select
+                                        value={selectedTargetUuid}
+                                        onChange={(e) => setSelectedTargetUuid(e.target.value)}
+                                        className="w-full bg-black/30 border border-white/15 rounded-lg px-3 py-2 text-xs"
+                                    >
+                                        <option value="">ユーザーを選択してください...</option>
+                                        {usersList.filter((u) => u.user_uuid).map((u) => (
+                                            <option key={u.user_uuid} value={u.user_uuid}>
+                                                {u.name || u.email} ({u.email}) — {u.user_uuid}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
+                                <div>
+                                    <label className="block text-xs opacity-70 mb-1">現在の付与済み管理ロール</label>
+                                    <div className="flex flex-wrap gap-1.5 min-h-[34px] items-center">
+                                        {!selectedTargetUuid ? (
+                                            <span className="text-xs opacity-50">ユーザーを選択すると表示されます</span>
+                                        ) : targetAssumeableRoles.length === 0 ? (
+                                            <span className="text-xs opacity-50">付与済み管理ロールなし</span>
+                                        ) : (
+                                            targetAssumeableRoles.map((r) => (
+                                                <span
+                                                    key={r.assignment_id || r.role_id}
+                                                    className="px-2.5 py-1 text-xs rounded-full bg-indigo-500/20 border border-indigo-400/30 flex items-center gap-1.5"
+                                                >
+                                                    <span className="font-mono font-semibold">{r.role_id}</span>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleUnassignAssumeableRole(r.role_id)}
+                                                        className="hover:text-rose-300 opacity-75 hover:opacity-100"
+                                                        title="管理ロールを剥奪"
+                                                    >
+                                                        ✕
+                                                    </button>
+                                                </span>
+                                            ))
+                                        )}
+                                    </div>
+                                </div>
+                            </div>
+                            {selectedTargetUuid && (
+                                <form onSubmit={handleAssignAssumeableRole} className="grid grid-cols-1 md:grid-cols-4 gap-2 pt-2 border-t border-white/10">
+                                    <select
+                                        value={assignRoleId}
+                                        onChange={(e) => setAssignRoleId(e.target.value)}
+                                        className="bg-black/30 border border-white/15 rounded-lg px-3 py-2 text-xs"
+                                    >
+                                        <option value="">付与ロールを選択...</option>
+                                        {(iamRolesCatalog.length > 0 ? iamRolesCatalog : [
+                                            { role_id: 'iam-admin', label: 'iam-admin' },
+                                            { role_id: 'pdp-admin', label: 'pdp-admin' },
+                                            { role_id: 'audit-admin', label: 'audit-admin' },
+                                            { role_id: 'mcp-admin', label: 'mcp-admin' },
+                                            { role_id: 'knowledge-admin', label: 'knowledge-admin' }
+                                        ]).map((r) => {
+                                            const rid = r.role_id || r.id || r;
+                                            return <option key={rid} value={rid}>{rid}</option>;
+                                        })}
+                                    </select>
+                                    <input
+                                        type="text"
+                                        value={assignApprovalId}
+                                        onChange={(e) => setAssignApprovalId(e.target.value)}
+                                        placeholder="4-eyes 承認 ID（統制ロール時必須）"
+                                        className="bg-black/30 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono"
+                                    />
+                                    <input
+                                        type="text"
+                                        value={assignReason}
+                                        onChange={(e) => setAssignReason(e.target.value)}
+                                        placeholder="付与理由"
+                                        className="bg-black/30 border border-white/15 rounded-lg px-3 py-2 text-xs"
+                                    />
+                                    <button
+                                        type="submit"
+                                        className="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded-lg text-xs font-bold"
+                                    >
+                                        パスキー署名で付与
+                                    </button>
+                                </form>
+                            )}
+                        </div>
+                    )}
+
                     {/* Pending Invitations */}
                     {invitations.length > 0 && (
                         <div>
@@ -416,6 +653,14 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                     onAvatarUpdate={() => window.location.reload()}
                 />
             )}
+
+            <ReauthPasskeyModal
+                isOpen={Boolean(pendingReauth)}
+                onClose={() => setPendingReauth(null)}
+                onVerified={handleReauthVerified}
+                context={pendingReauth?.context || {}}
+                operationMode={user?.operation_mode === 'solo' ? 'solo' : 'enterprise_strict'}
+            />
         </div>
     );
 };

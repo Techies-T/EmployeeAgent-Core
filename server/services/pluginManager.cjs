@@ -91,7 +91,7 @@ const WIDGET_CATALOG = [
         packageId: 'com.techies.widget.mcp-chat',
         name: 'MCP クライアント',
         englishName: 'ZTA MCP Analytics Client',
-        version: '1.0.0',
+        version: '1.2.0',
         deploymentType: 'container',
         repository: 'Techies-T/ea-widget-mcp-chat',
         category: 'core_ai',
@@ -442,7 +442,7 @@ const WIDGET_CATALOG = [
         shortDescription: 'デスクトップ内でWebページや外部ダッシュボードを表示するミニブラウザ',
         salesPitch: 'ワークスペースから離れずに参照URLや社内ポータルを確認できます。',
         windowConfig: { defaultWidth: 800, defaultHeight: 600 },
-        providesCapabilities: [],
+        providesCapabilities: ['capability:desktop-browser'],
         consumesCapabilities: [],
         aiRouting: { usesAi: false },
         permissionsSchema: {

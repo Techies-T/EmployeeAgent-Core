@@ -7,43 +7,78 @@ const Window = ({ id: _id, title, children, initialX, initialY, initialWidth, in
     const [width, setWidth] = useState(initialWidth);
     const [height, setHeight] = useState(initialHeight);
     const [pos, setPos] = useState({ x: initialX, y: Math.max(28, initialY) });
+    const [prevInitialBounds, setPrevInitialBounds] = useState({
+        initialWidth,
+        initialHeight,
+        initialX,
+        initialY
+    });
+    const [viewport, setViewport] = useState(() => ({
+        width: typeof window !== 'undefined' ? window.innerWidth : 1280,
+        height: typeof window !== 'undefined' ? window.innerHeight : 800
+    }));
     const [isResizing, setIsResizing] = useState(false);
     const [isDragging, setIsDragging] = useState(false);
     const [isMaximized, setIsMaximized] = useState(false);
     const [preMaximizeState, setPreMaximizeState] = useState(null);
 
-    // Sync clamped dimensions/position when parent adjusts for viewport size
-    useEffect(() => {
-        if (!isResizing && !isMaximized) {
+    // Sync clamped dimensions/position when parent adjusts for viewport size without remounting or effect cascades
+    if (
+        prevInitialBounds.initialWidth !== initialWidth ||
+        prevInitialBounds.initialHeight !== initialHeight ||
+        prevInitialBounds.initialX !== initialX ||
+        prevInitialBounds.initialY !== initialY
+    ) {
+        const sizeChanged = prevInitialBounds.initialWidth !== initialWidth || prevInitialBounds.initialHeight !== initialHeight;
+        const posChanged = prevInitialBounds.initialX !== initialX || prevInitialBounds.initialY !== initialY;
+        setPrevInitialBounds({ initialWidth, initialHeight, initialX, initialY });
+        if (sizeChanged && !isResizing && !isMaximized) {
             setWidth(initialWidth);
             setHeight(initialHeight);
         }
-    }, [initialWidth, initialHeight, isResizing, isMaximized]);
-
-    useEffect(() => {
-        if (!isDragging && !isMaximized) {
+        if (posChanged && !isDragging && !isMaximized) {
             setPos({ x: initialX, y: Math.max(28, initialY) });
         }
-    }, [initialX, initialY, isDragging, isMaximized]);
+    }
+
+    // Track viewport resize so maximized windows stay fitted to window.innerWidth / window.innerHeight - 100
+    useEffect(() => {
+        if (typeof window === 'undefined') return undefined;
+        const handleViewportResize = () => {
+            const vw = window.innerWidth;
+            const vh = window.innerHeight;
+            setViewport({ width: vw, height: vh });
+            if (isMaximized) {
+                setWidth(vw);
+                setHeight(Math.max(200, vh - 100));
+            }
+        };
+        window.addEventListener('resize', handleViewportResize);
+        return () => window.removeEventListener('resize', handleViewportResize);
+    }, [isMaximized]);
 
     const onResize = (event, { size }) => {
+        if (isMaximized) return;
         setWidth(size.width);
         setHeight(size.height);
     };
 
     const onResizeStop = (event, { size }) => {
         setIsResizing(false);
+        if (isMaximized) return;
         if (onUpdate) {
             onUpdate(_id, { width: size.width, height: size.height });
         }
     };
 
     const onDrag = (e, data) => {
+        if (isMaximized) return;
         setPos({ x: data.x, y: Math.max(28, data.y) });
     };
 
     const onDragStop = (e, data) => {
         setIsDragging(false);
+        if (isMaximized) return;
         const clampedY = Math.max(28, data.y);
         setPos({ x: data.x, y: clampedY });
         if (onUpdate) {
@@ -52,103 +87,58 @@ const Window = ({ id: _id, title, children, initialX, initialY, initialWidth, in
     };
 
     const toggleMaximize = () => {
-        console.log("Window: toggleMaximize called");
         if (isMaximized) {
-            // Restore
             if (preMaximizeState) {
                 setWidth(preMaximizeState.width);
                 setHeight(preMaximizeState.height);
+                if (preMaximizeState.pos) {
+                    setPos(preMaximizeState.pos);
+                }
             }
             setIsMaximized(false);
         } else {
-            // Maximize
-            setPreMaximizeState({ width, height });
-            setWidth(window.innerWidth);
-            setHeight(window.innerHeight - 30 - 70); // Minus menubar and dock approx
+            const vw = typeof window !== 'undefined' ? window.innerWidth : viewport.width;
+            const vh = typeof window !== 'undefined' ? window.innerHeight : viewport.height;
+            setPreMaximizeState({ width, height, pos });
+            setViewport({ width: vw, height: vh });
+            setWidth(vw);
+            setHeight(Math.max(200, vh - 100)); // Minus menubar (30) and dock (70)
             setIsMaximized(true);
         }
     };
 
-    // If minimized, hide
-    if (minimized) {
-        return null;
-    }
+    const effectiveWidth = isMaximized ? viewport.width : width;
+    const effectiveHeight = isMaximized ? Math.max(200, viewport.height - 100) : height;
+    const effectivePosition = isMaximized ? { x: 0, y: 30 } : pos;
 
-    // Calculate position style based on maximization
-    if (isMaximized) {
-        return (
-            <div
-                id={_id}
-                style={{
-                    position: 'absolute',
-                    top: 30,
-                    left: 0,
-                    width: '100vw',
-                    height: 'calc(100vh - 100px)', // Leave room for Dock
-                    zIndex: zIndex,
-                    backgroundColor: '#fff',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    pointerEvents: 'auto'
-                }}
-                onClick={() => onFocus(_id)}
-            >
-                <div
-                    className="window-header"
-                    style={{
-                        height: '30px',
-                        backgroundColor: '#f0f0f0',
-                        display: 'flex',
-                        alignItems: 'center',
-                        padding: '0 10px',
-                        position: 'relative',
-                        zIndex: 10000
-                    }}
-                    onDoubleClick={toggleMaximize}
-                >
-                    <div style={{ display: 'flex', gap: '8px' }}>
-                        <div
-                            onClick={(e) => { e.stopPropagation(); console.log("Close clicked"); onClose(_id); }}
-                            onMouseDown={(e) => e.stopPropagation()}
-                            style={{ width: '12px', height: '12px', borderRadius: '50%', backgroundColor: '#ff5f56', cursor: 'pointer' }}
-                        ></div>
-                        <div
-                            onClick={(e) => { e.stopPropagation(); console.log("Minimize clicked"); onMinimize(_id); }}
-                            onMouseDown={(e) => e.stopPropagation()}
-                            style={{ width: '12px', height: '12px', borderRadius: '50%', backgroundColor: '#ffbd2e', cursor: 'pointer' }}
-                        ></div>
-                        <div
-                            onClick={(e) => { e.stopPropagation(); console.log("Maximize clicked"); toggleMaximize(); }}
-                            onMouseDown={(e) => e.stopPropagation()}
-                            style={{ width: '12px', height: '12px', borderRadius: '50%', backgroundColor: '#27c93f', cursor: 'pointer' }}
-                        ></div>
-                    </div>
-                    <div style={{ flex: 1, textAlign: 'center', fontSize: '13px', fontWeight: '600', color: '#333' }}>
-                        {title}
-                    </div>
-                    <div style={{ width: '52px' }}></div>
-                </div>
-                <div style={{ flex: 1, overflow: 'hidden', position: 'relative' }}>
-                    {children}
-                </div>
-            </div>
-        );
-    }
+    const maxWinWidth = isMaximized
+        ? Math.max(320, viewport.width)
+        : Math.max(320, viewport.width - 16);
+    const maxWinHeight = isMaximized
+        ? Math.max(240, viewport.height - 100)
+        : Math.max(240, viewport.height - 108);
 
-    const maxWinWidth = typeof window !== 'undefined' ? Math.max(320, window.innerWidth - 16) : 1600;
-    const maxWinHeight = typeof window !== 'undefined' ? Math.max(240, window.innerHeight - 108) : 1000;
-
+    // Single unified React tree (<Draggable> -> <div ref={nodeRef}> -> <Resizable> -> <div> -> {children})
+    // Preserves child DOM & plugin iframes across minimize / maximize / restore transitions without unmounting.
     return (
         <Draggable
             nodeRef={nodeRef}
+            disabled={isMaximized}
             handle=".window-header"
             cancel=".no-drag"
-            position={pos}
-            bounds={{ top: 28, left: 0, right: Math.max(0, (typeof window !== 'undefined' ? window.innerWidth : 1280) - 100), bottom: Math.max(60, (typeof window !== 'undefined' ? window.innerHeight : 800) - 60) }}
+            position={effectivePosition}
+            bounds={isMaximized ? undefined : {
+                top: 28,
+                left: 0,
+                right: Math.max(0, viewport.width - 100),
+                bottom: Math.max(60, viewport.height - 60)
+            }}
             enableUserSelectHack={false}
             onStart={() => {
                 onFocus(_id);
-                setIsDragging(true);
+                if (!isMaximized) {
+                    setIsDragging(true);
+                }
             }}
             onDrag={onDrag}
             onStop={onDragStop}
@@ -158,28 +148,32 @@ const Window = ({ id: _id, title, children, initialX, initialY, initialWidth, in
                 id={_id}
                 style={{
                     position: 'absolute',
+                    top: 0,
+                    left: 0,
                     zIndex: zIndex,
-                    pointerEvents: 'auto'
+                    display: minimized ? 'none' : 'block',
+                    pointerEvents: minimized ? 'none' : 'auto'
                 }}
                 onClick={() => onFocus(_id)}
             >
                 <Resizable
-                    width={width}
-                    height={height}
-                    onResize={onResize}
-                    onResizeStart={() => setIsResizing(true)}
-                    onResizeStop={onResizeStop}
+                    width={effectiveWidth}
+                    height={effectiveHeight}
+                    onResize={isMaximized ? undefined : onResize}
+                    onResizeStart={isMaximized ? undefined : () => setIsResizing(true)}
+                    onResizeStop={isMaximized ? undefined : onResizeStop}
+                    resizeHandles={isMaximized ? [] : ['se']}
                     minConstraints={[300, 200]}
                     maxConstraints={[maxWinWidth, maxWinHeight]}
                 >
                     <div
                         className="react-resizable"
                         style={{
-                            width: width,
-                            height: height,
+                            width: effectiveWidth,
+                            height: effectiveHeight,
                             backgroundColor: '#fff',
-                            borderRadius: '10px',
-                            boxShadow: '0 10px 30px rgba(0,0,0,0.2)',
+                            borderRadius: isMaximized ? '0px' : '10px',
+                            boxShadow: isMaximized ? 'none' : '0 10px 30px rgba(0,0,0,0.2)',
                             display: 'flex',
                             flexDirection: 'column',
                             overflow: 'hidden',
@@ -209,19 +203,34 @@ const Window = ({ id: _id, title, children, initialX, initialY, initialWidth, in
                             <div style={{ display: 'flex', gap: '8px' }}>
                                 <div
                                     className="no-drag"
-                                    onClick={(e) => { e.stopPropagation(); console.log("Close clicked"); onClose(_id); }}
+                                    role="button"
+                                    tabIndex={0}
+                                    aria-label="ウィンドウを閉じる"
+                                    title="閉じる"
+                                    onClick={(e) => { e.stopPropagation(); onClose(_id); }}
+                                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); onClose(_id); } }}
                                     onMouseDown={(e) => e.stopPropagation()}
                                     style={{ width: '12px', height: '12px', borderRadius: '50%', backgroundColor: '#ff5f56', cursor: 'pointer' }}
                                 ></div>
                                 <div
                                     className="no-drag"
-                                    onClick={(e) => { e.stopPropagation(); console.log("Minimize clicked"); onMinimize(_id); }}
+                                    role="button"
+                                    tabIndex={0}
+                                    aria-label="ウィンドウを最小化"
+                                    title="最小化"
+                                    onClick={(e) => { e.stopPropagation(); onMinimize(_id); }}
+                                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); onMinimize(_id); } }}
                                     onMouseDown={(e) => e.stopPropagation()}
                                     style={{ width: '12px', height: '12px', borderRadius: '50%', backgroundColor: '#ffbd2e', cursor: 'pointer' }}
                                 ></div>
                                 <div
                                     className="no-drag"
-                                    onClick={(e) => { e.stopPropagation(); console.log("Maximize clicked"); toggleMaximize(); }}
+                                    role="button"
+                                    tabIndex={0}
+                                    aria-label={isMaximized ? "元のサイズに戻す" : "ウィンドウを最大化"}
+                                    title={isMaximized ? "元のサイズに戻す" : "最大化"}
+                                    onClick={(e) => { e.stopPropagation(); toggleMaximize(); }}
+                                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); toggleMaximize(); } }}
                                     onMouseDown={(e) => e.stopPropagation()}
                                     style={{ width: '12px', height: '12px', borderRadius: '50%', backgroundColor: '#27c93f', cursor: 'pointer' }}
                                 ></div>
@@ -229,7 +238,7 @@ const Window = ({ id: _id, title, children, initialX, initialY, initialWidth, in
                             <div style={{ flex: 1, textAlign: 'center', fontSize: '13px', fontWeight: '600', color: '#333' }}>
                                 {title}
                             </div>
-                            <div style={{ width: '52px' }}></div> {/* Spacer to center title */}
+                            <div style={{ width: '52px' }}></div>
                         </div>
                         <div style={{ flex: 1, overflow: 'hidden', position: 'relative' }}>
                             {children}

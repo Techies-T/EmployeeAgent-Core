@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const RESOURCE_TYPE_OPTIONS = [
     { value: 'mcp_server', label: '🔌 MCP サーバー / データベース権限', icon: '🔌', badgeCls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
@@ -81,6 +82,7 @@ const MODEL_PERMISSION_CHOICES = [
 ];
 
 const ZtaPolicyMatrixTab = ({
+    user,
     installedWidgets = [],
     ragFolders = [],
     onPoliciesUpdated,
@@ -94,6 +96,7 @@ const ZtaPolicyMatrixTab = ({
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     const [saveBanner, setSaveBanner] = useState('');
+    const [errorBanner, setErrorBanner] = useState('');
 
     // New Role Creation form
     const [showNewRoleModal, setShowNewRoleModal] = useState(false);
@@ -124,13 +127,34 @@ const ZtaPolicyMatrixTab = ({
 
     const fetchPdpAll = async () => {
         setLoading(true);
+        setErrorBanner('');
         try {
-            const [pdpRes, mcpRes, podsRes] = await Promise.all([
-                fetch('/api/core/pdp').then(r => r.json()).catch(() => ({})),
-                fetch('/api/mcp/servers').then(r => r.json()).catch(() => []),
-                fetch('/api/pods').then(r => r.json()).catch(() => ({}))
+            const [pdpResp, mcpRes, podsRes] = await Promise.all([
+                privilegedFetch('/api/core/pdp').catch(() => null),
+                privilegedFetch('/api/mcp/servers').then(r => (r.ok ? r.json() : [])).catch(() => []),
+                privilegedFetch('/api/pods').then(r => (r.ok ? r.json() : {})).catch(() => ({}))
             ]);
-            const loadedPolicies = pdpRes.pdp || pdpRes.policies || {};
+            if (pdpResp && !pdpResp.ok) {
+                const errData = await pdpResp.json().catch(() => ({}));
+                setErrorBanner(errData.error || errData.message || 'ZTA PDP ポリシーの取得権限がありません（pdp-admin / audit-admin / mcp-admin への Change Role が必要です）。');
+                setPdpPolicies({});
+                return;
+            }
+            const pdpRes = pdpResp ? await pdpResp.json().catch(() => ({})) : {};
+            let loadedPolicies = pdpRes.pdp || pdpRes.policies || {};
+
+            // R2-U3: /api/pdp/policies に保存された版管理済み rbac-matrix を読み戻してマージ表示する
+            const targetDomain = user?.assumed_role === 'knowledge-pdp-editor' ? 'knowledge' : 'mcp';
+            if (user?.workspace_id) {
+                const govRes = await privilegedFetch(`/api/pdp/policies?domain=${encodeURIComponent(targetDomain)}&workspace_id=${encodeURIComponent(user.workspace_id)}`).catch(() => null);
+                if (govRes?.ok) {
+                    const govData = await govRes.json().catch(() => ({}));
+                    const matrixPol = (Array.isArray(govData.policies) ? govData.policies : []).find((p) => p.policy_key === `rbac-matrix-${targetDomain}`);
+                    if (matrixPol?.policy_document?.matrix && typeof matrixPol.policy_document.matrix === 'object') {
+                        loadedPolicies = { ...loadedPolicies, ...matrixPol.policy_document.matrix };
+                    }
+                }
+            }
             setPdpPolicies(loadedPolicies);
             if (pdpRes.presets || pdpRes.rolePresets) {
                 setPresets(pdpRes.presets || pdpRes.rolePresets);
@@ -156,18 +180,81 @@ const ZtaPolicyMatrixTab = ({
 
     useEffect(() => {
         fetchPdpAll();
-    }, []);
+    }, [user?.assumed_role, user?.role_session_id]);
 
     const savePdpToServer = async (updatedPdp, bannerMsg = 'ロール権限ポリシーを保存しました') => {
         setSaving(true);
-        setPdpPolicies(updatedPdp);
+        setErrorBanner('');
+        const previousPdp = pdpPolicies;
+        const assumedRole = user?.assumed_role || null;
+        const canSaveViaPdpGovernance = ['pdp-admin', 'mcp-pdp-editor', 'knowledge-pdp-editor', 'root-breakglass'].includes(assumedRole);
+
         try {
-            const res = await fetch('/api/core/pdp', {
+            if (canSaveViaPdpGovernance) {
+                const targetDomain = assumedRole === 'knowledge-pdp-editor' ? 'knowledge' : 'mcp';
+                const targetWs = user?.workspace_id || null;
+                if (!targetWs) {
+                    setPdpPolicies(previousPdp);
+                    setErrorBanner('保存にはワークスペースに紐づいた mcp-pdp-editor / knowledge-pdp-editor の JIT リースへの Change Role が必要です。');
+                    return;
+                }
+                const allowedResourceType = targetDomain === 'knowledge' ? 'knowledge_space' : 'mcp_server';
+                const scopedMatrix = {};
+                for (const [rk, rv] of Object.entries(updatedPdp || {})) {
+                    scopedMatrix[rk] = {
+                        name: rv?.name || rk,
+                        ...(targetDomain === 'mcp'
+                            ? { mcp_scopes: rv?.mcp_scopes || [], mcp_rules: rv?.mcp_rules || {} }
+                            : { allowed_rag_folders: rv?.allowed_rag_folders || [] }),
+                        grants: (Array.isArray(rv?.grants) ? rv.grants : []).filter((g) => g?.resource_type === allowedResourceType)
+                    };
+                }
+                const policyKey = `rbac-matrix-${targetDomain}`;
+                const listRes = await privilegedFetch(`/api/pdp/policies?domain=${encodeURIComponent(targetDomain)}&workspace_id=${encodeURIComponent(targetWs)}`);
+                const listData = listRes.ok ? await listRes.json().catch(() => ({})) : {};
+                const existing = (Array.isArray(listData.policies) ? listData.policies : []).find((p) => p.policy_key === policyKey);
+
+                const saveRes = existing
+                    ? await privilegedFetch(`/api/pdp/policies/${encodeURIComponent(existing.policy_id)}`, {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            domain: targetDomain,
+                            workspace_id: targetWs,
+                            expected_version: existing.version,
+                            reason: bannerMsg,
+                            policy_document: { matrix: scopedMatrix }
+                        })
+                    })
+                    : await privilegedFetch('/api/pdp/policies', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            domain: targetDomain,
+                            workspace_id: targetWs,
+                            policy_key: policyKey,
+                            reason: bannerMsg,
+                            policy_document: { matrix: scopedMatrix }
+                        })
+                    });
+                const saveData = await saveRes.json().catch(() => ({}));
+                if (!saveRes.ok) {
+                    setPdpPolicies(previousPdp);
+                    setErrorBanner(saveData.error || saveData.message || 'ZTA PDP ポリシーの保存に失敗しました（JIT リース必須）。');
+                    return;
+                }
+                setPdpPolicies(updatedPdp);
+                setSaveBanner(`${bannerMsg}（版管理 /api/pdp/policies へ保存・PEP 反映完了）`);
+                setTimeout(() => setSaveBanner(''), 3000);
+                return;
+            }
+
+            const res = await privilegedFetch('/api/core/pdp', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ pdp: updatedPdp })
             });
-            const data = await res.json();
+            const data = await res.json().catch(() => ({}));
             if (res.ok && data.pdp) {
                 setPdpPolicies(data.pdp);
                 if (onPoliciesUpdated && data.rbacPolicies) {
@@ -175,9 +262,13 @@ const ZtaPolicyMatrixTab = ({
                 }
                 setSaveBanner(bannerMsg);
                 setTimeout(() => setSaveBanner(''), 3000);
+            } else {
+                setPdpPolicies(previousPdp);
+                setErrorBanner(data.error || data.message || '保存には mcp-pdp-editor / knowledge-pdp-editor の JIT リースへの Change Role が必要です。');
             }
         } catch (err) {
-            console.error('Failed to save ZTA PDP:', err);
+            setPdpPolicies(previousPdp);
+            setErrorBanner(err.message || 'ZTA PDP ポリシーの保存に失敗しました');
         } finally {
             setSaving(false);
         }
@@ -186,13 +277,14 @@ const ZtaPolicyMatrixTab = ({
     const handleApplyRolePreset = async (presetKey) => {
         if (!presetKey) return;
         setSaving(true);
+        setErrorBanner('');
         try {
-            const res = await fetch('/api/core/pdp', {
+            const res = await privilegedFetch('/api/core/pdp', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ applyPresetKey: presetKey })
             });
-            const data = await res.json();
+            const data = await res.json().catch(() => ({}));
             if (res.ok && data.pdp) {
                 setPdpPolicies(data.pdp);
                 setSelectedRoleKey(presetKey);
@@ -201,9 +293,11 @@ const ZtaPolicyMatrixTab = ({
                 }
                 setSaveBanner(`テンプレート「${presets[presetKey]?.displayName || presetKey}」を追加・有効化しました`);
                 setTimeout(() => setSaveBanner(''), 3500);
+            } else {
+                setErrorBanner(data.error || data.message || 'テンプレート直接適用は禁止されています。「🗂️ ワークスペース PDP」タブから JIT リース経由で変更してください。');
             }
         } catch (err) {
-            console.error('Failed to apply preset:', err);
+            setErrorBanner(err.message || 'テンプレート適用に失敗しました');
         } finally {
             setSaving(false);
         }
@@ -600,6 +694,12 @@ const ZtaPolicyMatrixTab = ({
                     <div className="mt-3 px-3.5 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center justify-between">
                         <span>✅ {saveBanner}</span>
                         <button type="button" onClick={() => setSaveBanner('')} className="text-emerald-600 hover:text-emerald-900 cursor-pointer">✕</button>
+                    </div>
+                )}
+                {errorBanner && (
+                    <div className="mt-3 px-3.5 py-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center justify-between">
+                        <span>🚫 {errorBanner}</span>
+                        <button type="button" onClick={() => setErrorBanner('')} className="text-rose-600 hover:text-rose-900 cursor-pointer">✕</button>
                     </div>
                 )}
 

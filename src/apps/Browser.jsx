@@ -3,13 +3,45 @@ import React, { useState, useRef, useEffect } from 'react';
 const Browser = ({ initialUrl, driveFileId, liveContent }) => {
     const [url, setUrl] = useState('');
     const [src, setSrc] = useState(null);
-    const [srcDoc, setSrcDoc] = useState('');
+    const [sandboxHtml, setSandboxHtml] = useState('');
     const [loading, setLoading] = useState(false);
     const iframeRef = useRef(null);
+    const latestSandboxHtmlRef = useRef('');
+
+    const postSandboxHtml = React.useCallback(() => {
+        if (iframeRef.current?.contentWindow && latestSandboxHtmlRef.current) {
+            const bridge = `<script>window.addEventListener('message',function(e){if(e.source===window.parent&&e.data&&e.data.type==='EA_SANDBOX_RENDER'&&typeof e.data.html==='string'){document.open();document.write(e.data.html);document.close();}});</script>`;
+            const htmlPayload = latestSandboxHtmlRef.current.includes('<head>')
+                ? latestSandboxHtmlRef.current.replace('<head>', `<head>${bridge}`)
+                : `${bridge}${latestSandboxHtmlRef.current}`;
+            iframeRef.current.contentWindow.postMessage(
+                { type: 'EA_SANDBOX_RENDER', html: htmlPayload },
+                '*'
+            );
+        }
+    }, []);
+
+    useEffect(() => {
+        latestSandboxHtmlRef.current = sandboxHtml || '';
+        if (sandboxHtml) {
+            postSandboxHtml();
+        }
+    }, [sandboxHtml, postSandboxHtml]);
+
+    useEffect(() => {
+        const handleMsg = (event) => {
+            if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return;
+            if (event.data && event.data.type === 'EA_SANDBOX_READY') {
+                postSandboxHtml();
+            }
+        };
+        window.addEventListener('message', handleMsg);
+        return () => window.removeEventListener('message', handleMsg);
+    }, [postSandboxHtml]);
 
     useEffect(() => {
         if (liveContent) {
-            setSrcDoc(liveContent);
+            setSandboxHtml(liveContent);
             setSrc(null);
             if (!url) setUrl('Live Preview');
             return;
@@ -20,55 +52,32 @@ const Browser = ({ initialUrl, driveFileId, liveContent }) => {
                 .then(res => res.json())
                 .then(data => {
                     if (data.content) {
-                        // Inject API Proxy Interceptor
-                        const interceptorScript = `
-                            <script>
-                            (function() {
-                                const originalFetch = window.fetch;
-                                window.fetch = async (input, init) => {
-                                    let url = input;
-                                    if (input instanceof Request) {
-                                        url = input.url;
-                                    }
-                                    
-                                    if (typeof url === 'string' && url.includes('generativelanguage.googleapis.com')) {
-                                        console.log('Intercepting Gemini API call:', url);
-                                        const proxyUrl = '/api/gemini/proxy?target=' + encodeURIComponent(url);
-                                        return originalFetch(proxyUrl, init);
-                                    }
-                                    return originalFetch(input, init);
-                                };
-                            })();
-                            </script>
-                        `;
-                        setSrcDoc(interceptorScript + data.content);
+                        setSandboxHtml(data.content);
                         setSrc(null);
                         setUrl(data.name || 'Google Drive File');
                     } else {
-                        setSrcDoc(`<h1>Error reading file</h1><p>${data.error || 'Unknown error'}</p>`);
+                        setSandboxHtml(`<h1>Error reading file</h1><p>${data.error || 'Unknown error'}</p>`);
                     }
                 })
                 .catch(err => {
-                    setSrcDoc(`<h1>Error</h1><p>${err.message}</p>`);
+                    setSandboxHtml(`<h1>Error</h1><p>${err.message}</p>`);
                 })
                 .finally(() => setLoading(false));
         } else if (initialUrl) {
             setUrl(initialUrl);
-            // Directly set src/srcDoc based on logic
             if (initialUrl.startsWith('/') || initialUrl.match(/^[a-zA-Z]:\\/)) {
-                // Local file logic (kept for backward compatibility if needed, but Finder won't use it)
                 fetch(`/api/fs/read?path=${encodeURIComponent(initialUrl)}`)
                     .then(res => res.json())
                     .then(data => {
                         if (data.content) {
-                            setSrcDoc(data.content);
+                            setSandboxHtml(data.content);
                             setSrc(null);
                         }
                     })
                     .catch(console.error);
             } else {
                 setSrc(initialUrl.startsWith('http') ? initialUrl : 'https://' + initialUrl);
-                setSrcDoc(null);
+                setSandboxHtml('');
             }
         }
     }, [initialUrl, driveFileId, liveContent]);
@@ -76,7 +85,7 @@ const Browser = ({ initialUrl, driveFileId, liveContent }) => {
     const handleNavigate = async (e) => {
         e?.preventDefault();
         setLoading(true);
-        setSrcDoc(null);
+        setSandboxHtml('');
 
         let targetUrl = url;
 
@@ -86,14 +95,14 @@ const Browser = ({ initialUrl, driveFileId, liveContent }) => {
                 const res = await fetch(`/api/fs/read?path=${encodeURIComponent(targetUrl)}`);
                 if (res.ok) {
                     const data = await res.json();
-                    setSrcDoc(data.content);
+                    setSandboxHtml(data.content || '');
                     setSrc(null);
                 } else {
-                    setSrcDoc(`<h1>Error reading file</h1><p>Status: ${res.status}</p>`);
+                    setSandboxHtml(`<h1>Error reading file</h1><p>Status: ${res.status}</p>`);
                     setSrc(null);
                 }
             } catch (err) {
-                setSrcDoc(`<h1>Error</h1><p>${err.message}</p>`);
+                setSandboxHtml(`<h1>Error</h1><p>${err.message}</p>`);
                 setSrc(null);
             }
         } else {
@@ -177,11 +186,12 @@ const Browser = ({ initialUrl, driveFileId, liveContent }) => {
                 )}
                 <iframe
                     ref={iframeRef}
-                    src={src}
-                    srcDoc={srcDoc}
+                    src={sandboxHtml ? '/sandbox-preview-frame' : src}
+                    onLoad={sandboxHtml ? postSandboxHtml : undefined}
                     style={{ width: '100%', height: '100%', border: 'none', display: 'block' }}
                     title="Browser"
-                    sandbox="allow-scripts allow-forms allow-popups allow-modals allow-presentation allow-same-origin"
+                    sandbox={sandboxHtml ? 'allow-scripts' : 'allow-scripts allow-forms allow-popups'}
+                    referrerPolicy="no-referrer"
                     allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
                 />
             </div>

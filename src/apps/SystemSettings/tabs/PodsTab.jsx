@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const PodsTab = ({ user, hasAction }) => {
     const [pods, setPods] = useState([]);
@@ -15,7 +16,7 @@ const PodsTab = ({ user, hasAction }) => {
     const loadPods = () => {
         setIsLoading(true);
         setError('');
-        fetch('/api/pods')
+        privilegedFetch('/api/pods')
             .then(res => {
                 if (!res.ok) throw new Error('Pod一覧の取得に失敗しました。');
                 return res.json();
@@ -59,7 +60,7 @@ const PodsTab = ({ user, hasAction }) => {
         const method = isNew ? 'POST' : 'PUT';
 
         try {
-            const res = await fetch(url, {
+            const res = await privilegedFetch(url, {
                 method,
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ name, description })
@@ -83,7 +84,7 @@ const PodsTab = ({ user, hasAction }) => {
         setError('');
 
         try {
-            const res = await fetch(`/api/pods/${id}`, {
+            const res = await privilegedFetch(`/api/pods/${encodeURIComponent(id)}`, {
                 method: 'DELETE'
             });
             const data = await res.json();

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import ZtaGatewayAuditSubTab from './ZtaGatewayAuditSubTab';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const SecurityLogsTab = () => {
     const [activeSubTab, setActiveSubTab] = useState('zta_gateway');
@@ -16,7 +17,7 @@ const SecurityLogsTab = () => {
         setLoading(true);
         setError(null);
         try {
-            const res = await fetch('/api/security-logs');
+            const res = await privilegedFetch('/api/security-logs');
             if (!res.ok) {
                 if (res.status === 403) {
                     throw new Error('閲覧権限がありません（管理者のみアクセス可能です）');

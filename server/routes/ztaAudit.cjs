@@ -12,13 +12,13 @@ let tokenExpiresAt = 0;
  * Enrich ZTA Gateway transaction logs with EmployeeAgent end-user identity (user_email, user_id, user_roles)
  * from either _zta_context propagated to Gateway or local security_logs correlation.
  */
-async function enrichGatewayLogsWithUserIdentity(gatewayLogs = []) {
+async function enrichGatewayLogsWithUserIdentity(gatewayLogs = [], authCtx = null) {
     if (!Array.isArray(gatewayLogs) || gatewayLogs.length === 0) return gatewayLogs;
 
     let localMcpLogs = [];
     let allUsers = [];
     try {
-        const rawSecurityLogs = await auditDb.getLogs(1000);
+        const rawSecurityLogs = await auditDb.getLogs(1000, authCtx);
         localMcpLogs = (rawSecurityLogs || [])
             .filter(l => (l.event_type === 'mcp_tool_execution' || l.event_type === 'mcp_tool_access_blocked') && l.user_email)
             .map(l => {
@@ -196,22 +196,32 @@ async function getGatewayConnection() {
     throw error;
 }
 
+const ZTA_GATEWAY_AUDIT_ROLES = new Set(['audit-admin', 'pdp-admin', 'mcp-admin', 'mcp-pdp-editor']);
+
 /**
- * Middleware: Check if requesting user has admin / manage_system_settings permissions
+ * Middleware: Enforce Ch6 role & MCP domain scope isolation (Zero Standing Privileges).
+ * Only audit-admin, pdp-admin, mcp-admin, and mcp-pdp-editor may access ZTA-MCP-Gateway logs.
  */
-function requireAdmin(req, res, next) {
+function requireMcpAuditRole(req, res, next) {
     const user = req.user;
     if (!user) {
         return res.status(401).json({ error: 'unauthorized', message: 'Authentication required' });
     }
 
-    const allowed = user.allowed_actions || [];
-    const roles = Array.isArray(user.roles) ? user.roles : [user.role];
-    const isSuperAdmin = roles.includes('admin') || allowed.includes('*') || allowed.includes('action:manage_system_settings');
-
-    if (!isSuperAdmin) {
-        return res.status(403).json({ error: 'forbidden', message: 'Admin access required' });
+    const assumedRole = req.activeRole || user.assumed_role || null;
+    if (!assumedRole || !ZTA_GATEWAY_AUDIT_ROLES.has(assumedRole)) {
+        return res.status(403).json({
+            error: 'AUDIT_SCOPE_FORBIDDEN',
+            message: 'Active assumed_role (audit-admin, pdp-admin, mcp-admin, or mcp-pdp-editor) is required for ZTA Gateway audit logs.'
+        });
     }
+
+    req.ztaAuditCtx = {
+        tenantId: user.tenant_id || user.tenantId || auditDb.auditService.DEFAULT_TENANT_ID,
+        workspaceId: user.workspace_id || user.workspaceId || null,
+        actorId: user.user_uuid || user.actor_id || user.id || auditDb.auditService.SYSTEM_SCHEDULER_ACTOR_ID,
+        assumedRole
+    };
     next();
 }
 
@@ -219,7 +229,7 @@ function requireAdmin(req, res, next) {
  * GET /api/zta/audit/logs
  * Query filtered logs from ZTA-MCP-Gateway
  */
-router.get('/logs', requireAdmin, async (req, res) => {
+router.get('/logs', requireMcpAuditRole, async (req, res) => {
     try {
         const { gatewayUrl, token } = await getGatewayConnection();
         const queryParams = new URLSearchParams(req.query).toString();
@@ -243,11 +253,22 @@ router.get('/logs', requireAdmin, async (req, res) => {
         }
 
         const data = await gatewayRes.json();
-        const enrichedLogs = await enrichGatewayLogsWithUserIdentity(data.logs || []);
+        let rawLogs = Array.isArray(data.logs) ? data.logs : [];
+        const { assumedRole, workspaceId } = req.ztaAuditCtx || {};
+        // U-10 / R-S5: mcp-admin / mcp-pdp-editor は domain === 'mcp' かつ workspace_id === 自WS のみ許可（fail-closed）
+        if (['mcp-admin', 'mcp-pdp-editor'].includes(assumedRole)) {
+            rawLogs = rawLogs.filter((entry) => {
+                if (!entry || !entry.domain || !entry.workspace_id) return false;
+                if (String(entry.domain).toLowerCase() !== 'mcp') return false;
+                if (!workspaceId || String(entry.workspace_id) !== String(workspaceId)) return false;
+                return true;
+            });
+        }
+        const enrichedLogs = await enrichGatewayLogsWithUserIdentity(rawLogs, req.ztaAuditCtx);
         return res.json({
             connected: true,
             gatewayUrl,
-            ...data,
+            total: rawLogs.length,
             logs: enrichedLogs
         });
     } catch (err) {
@@ -266,7 +287,7 @@ router.get('/logs', requireAdmin, async (req, res) => {
  * GET /api/zta/audit/summary
  * Query summary metrics from ZTA-MCP-Gateway
  */
-router.get('/summary', requireAdmin, async (req, res) => {
+router.get('/summary', requireMcpAuditRole, async (req, res) => {
     try {
         const { gatewayUrl, token } = await getGatewayConnection();
         const targetUrl = `${gatewayUrl}/api/v1/audit/summary`;
@@ -289,12 +310,22 @@ router.get('/summary', requireAdmin, async (req, res) => {
         }
 
         const data = await gatewayRes.json();
-        const enrichedLogs = await enrichGatewayLogsWithUserIdentity(data.logs || []);
+        const { assumedRole } = req.ztaAuditCtx || {};
+        if (['mcp-admin', 'mcp-pdp-editor'].includes(assumedRole)) {
+            return res.json({
+                connected: true,
+                gatewayUrl,
+                scoped: true,
+                total_transactions: null,
+                allowed_count: null,
+                blocked_count: null,
+                deviation_count: null
+            });
+        }
         return res.json({
             connected: true,
             gatewayUrl,
-            ...data,
-            logs: enrichedLogs
+            ...data
         });
     } catch (err) {
         return res.json({

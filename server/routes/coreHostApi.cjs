@@ -4,9 +4,11 @@ const { GoogleGenAI } = require('@google/genai');
 const db = require('../db.cjs');
 const auditDb = require('../auditDb.cjs');
 const llmAdapter = require('../services/llmAdapter.cjs');
+const sessionService = require('../services/sessionService.cjs');
 const pluginManager = require('../services/pluginManager.cjs');
 const { getAllMcpToolsForGemini, callMcpTool, getMcpMetadata } = require('../mcpClient.cjs');
 const mcpHarnessService = require('../services/mcpHarnessService.cjs');
+const { resolveModelName } = require('./knowledgeMcp.cjs');
 
 /**
  * Factory creating ZTA-protected Core Platform Host API routes (/api/core/host/*)
@@ -24,7 +26,7 @@ function createCoreHostRouter(helpers = {}) {
 
     const LEVEL_RANK = { none: 0, read: 1, execute: 2, manage: 3 };
 
-    // ZTA PEP Middleware: Verify short-lived Agent JWT issued by /api/auth/token-exchange
+    // C-2 / M-31: Strict Agent JWT verification (no 'secret' fallback, algorithms: ['HS256'], dedicated aud & scope checks)
     async function requirePluginAgentJwt(req, res, next) {
         const authHeader = req.headers.authorization || '';
         if (!authHeader.startsWith('Bearer ')) {
@@ -32,37 +34,50 @@ function createCoreHostRouter(helpers = {}) {
         }
         const token = authHeader.substring(7);
         try {
-            const decoded = jwt.verify(token, process.env.JWT_SECRET || 'secret');
-            if (decoded.type !== 'agent_token' || !decoded.aud) {
-                return res.status(403).json({ error: 'Invalid token type: agent_token required' });
+            const decoded = jwt.verify(token, sessionService.getJwtSecret(), {
+                algorithms: ['HS256']
+            });
+            if (decoded.type !== 'agent_token' || !decoded.aud || String(decoded.aud).includes('*')) {
+                return res.status(403).json({ error: 'Invalid token type or audience: scoped agent_token required' });
             }
-            const widgetId = String(decoded.widgetId || decoded.aud).replace(/^app:/, '');
-            const isInstalled = await pluginManager.isWidgetInstalled(widgetId);
-            if (!isInstalled) {
-                return res.status(403).json({ error: `Plugin '${widgetId}' is not currently installed or active` });
+            const isHostAud = decoded.aud === 'ea-core:host-api';
+            const isAppAud = typeof decoded.aud === 'string' && decoded.aud.startsWith('app:');
+            if (!isHostAud && !isAppAud) {
+                return res.status(403).json({ error: 'ZTA Policy Denied: unauthorized audience for Core Host API' });
             }
-            const rank = LEVEL_RANK[decoded.widget_level] ?? LEVEL_RANK.execute;
+            const widgetId = String(decoded.widgetId || (isAppAud ? decoded.aud.slice(4) : '')).trim();
+            if (!isHostAud) {
+                if (!widgetId) {
+                    return res.status(403).json({ error: 'Missing widgetId claim' });
+                }
+                const isInstalled = await pluginManager.isWidgetInstalled(widgetId);
+                if (!isInstalled) {
+                    return res.status(403).json({ error: `Plugin '${widgetId}' is not currently installed or active` });
+                }
+            }
+            const rank = LEVEL_RANK[decoded.widget_level] ?? (isHostAud ? LEVEL_RANK.execute : LEVEL_RANK.none);
             if (rank < LEVEL_RANK.read) {
                 return res.status(403).json({ error: 'ZTA Policy Denied: widget_level is none' });
             }
 
             req.agentAuth = {
                 ...decoded,
-                widgetId,
+                widgetId: widgetId || 'host-internal',
                 levelRank: rank
             };
-            // Populate req.user for downstream EA-Core helpers (e.g. Calendar OAuth client & auditDb)
+            // Populate req.user with Zero Standing Privileges (always base 'user')
             req.user = {
                 id: decoded.userId || decoded.sub,
-                email: decoded.email,
-                name: decoded.name,
-                role: decoded.role,
-                allowed_actions: decoded.allowed_actions || [],
+                email: decoded.email || null,
+                name: decoded.name || null,
+                role: 'user',
+                base_role: 'user',
+                allowed_actions: [],
                 native_language: decoded.native_language || 'ja'
             };
             next();
         } catch (err) {
-            return res.status(401).json({ error: 'Invalid or expired Agent JWT', details: err.message });
+            return res.status(401).json({ error: 'Invalid or expired Agent JWT' });
         }
     }
 
@@ -98,16 +113,20 @@ function createCoreHostRouter(helpers = {}) {
         });
     });
 
-    // 2. POST /api/core/host/users/avatar - Update user's avatar URL
+    // 2. POST /api/core/host/users/avatar - Update authenticated user's own avatar URL only (C-2 IDOR fix)
     router.post('/users/avatar', (req, res) => {
         if (req.agentAuth.levelRank < LEVEL_RANK.execute) {
             return res.status(403).json({ error: 'ZTA Policy Denied: execute level required' });
         }
         const { userId, avatarUrl } = req.body || {};
-        if (!userId || !avatarUrl) {
-            return res.status(400).json({ error: 'userId and avatarUrl are required' });
+        if (!avatarUrl) {
+            return res.status(400).json({ error: 'avatarUrl is required' });
         }
-        db.run("UPDATE users SET avatar_url = ? WHERE id = ?", [avatarUrl, userId], function (err) {
+        if (userId !== undefined && String(userId) !== String(req.user.id)) {
+            return res.status(403).json({ error: 'ZTA Policy Denied: cannot modify another user avatar', code: 'AVATAR_IDOR_BLOCKED' });
+        }
+        const targetId = req.user.id;
+        db.run("UPDATE users SET avatar_url = ? WHERE id = ?", [avatarUrl, targetId], function (err) {
             if (err) return res.status(500).json({ error: 'Database error' });
             res.json({ success: true, avatar_url: avatarUrl });
         });
@@ -481,8 +500,8 @@ ${freeSlotsText || 'なし'}
                                 email: req.user?.email,
                                 googleId: req.agentAuth?.sub
                             },
-                            process.env.JWT_SECRET || 'secret',
-                            { expiresIn: '1m' }
+                            sessionService.getJwtSecret(),
+                            { algorithm: 'HS256', expiresIn: '1m' }
                         )
                     }
                 };
@@ -559,20 +578,30 @@ ${freeSlotsText || 'なし'}
         }
     });
 
-    // 9. POST /api/core/host/audit - Record security/compliance event in EA-Core auditDb
+    // 9. POST /api/core/host/audit - Record plugin telemetry event only (C-2: plugin_* allowlist & server-pinned actor)
+    const ALLOWED_PLUGIN_AUDIT_EVENTS = new Set([
+        'plugin_audit_event',
+        'plugin_tool_invoked',
+        'plugin_widget_opened',
+        'plugin_action_executed',
+        'plugin_error'
+    ]);
     router.post('/audit', async (req, res) => {
         const { eventType, action, status = 'success', details = {} } = req.body || {};
+        const safeEventType = ALLOWED_PLUGIN_AUDIT_EVENTS.has(eventType) ? eventType : 'plugin_audit_event';
+        const safeStatus = ['success', 'failure', 'blocked'].includes(status) ? status : 'success';
+        const safeAction = `plugin:${req.agentAuth.widgetId}:${String(action || 'event').replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 64)}`;
         try {
             await auditDb.logEvent({
                 userId: req.user.id,
                 userEmail: req.user.email,
-                eventType: eventType || 'plugin_audit_event',
-                action: action || `plugin:${req.agentAuth.widgetId}`,
-                status,
+                eventType: safeEventType,
+                action: safeAction,
+                status: safeStatus,
                 req,
                 details: {
                     pluginId: req.agentAuth.widgetId,
-                    ...details
+                    reportedDetails: typeof details === 'object' && details !== null ? details : {}
                 }
             });
             res.json({ success: true });
@@ -619,7 +648,9 @@ ${freeSlotsText || 'なし'}
                     matchedDomains.add('digital_agency');
                     matchedDomains.add('catalog');
                 }
-                if (msgLower.includes('ナレッジ') || msgLower.includes('knowledge') || msgLower.includes('マニュアル') || msgLower.includes('社内規程') || msgLower.includes('トークン') || msgLower.includes('token') || msgLower.includes('著者') || msgLower.includes('投稿数') || msgLower.includes('クロス集計')) {
+                if (msgLower.includes('ナレッジ') || msgLower.includes('knowledge') || msgLower.includes('マニュアル') || msgLower.includes('社内規程') || msgLower.includes('トークン') || msgLower.includes('token') || msgLower.includes('著者') || msgLower.includes('投稿数') || msgLower.includes('クロス集計') ||
+                    msgLower.includes('モデル別') || msgLower.includes('ai活用') || msgLower.includes('ai利用') || msgLower.includes('ai 活用') || msgLower.includes('ai 利用') ||
+                    msgLower.includes('know-who') || msgLower.includes('knowwho') || msgLower.includes('know who') || msgLower.includes('知見') || msgLower.includes('詳しい人') || msgLower.includes('専門') || msgLower.includes('エキスパート') || msgLower.includes('属人')) {
                     matchedDomains.add('knowledge_base');
                 }
                 if (msgLower.includes('カレンダー') || msgLower.includes('calendar') || msgLower.includes('予定') || msgLower.includes('ミーティング') || msgLower.includes('会議') || msgLower.includes('todo') || msgLower.includes('タスク') || msgLower.includes('gmail')) {
@@ -632,7 +663,7 @@ ${freeSlotsText || 'なし'}
                             (t.serverName && /aurora|rds/i.test(t.serverName)) ||
                             ['list_tables', 'describe_table', 'execute_query', 'run_query', 'get_table_schema', 'check_connection_status'].includes(t.name)
                         )) return true;
-                        if (matchedDomains.has('knowledge_base') && (t.name.includes('knowledge') || t.name.includes('author') || t.name.includes('post') || t.name.includes('crosstab'))) return true;
+                        if (matchedDomains.has('knowledge_base') && (t.name.includes('knowledge') || t.name.includes('author') || t.name.includes('post') || t.name.includes('crosstab') || t.name.includes('ai_usage') || t.name.includes('know_who') || t.name.includes('model'))) return true;
                         if (matchedDomains.has('npb_baseball') && (t.name.includes('query') || t.name.includes('sql') || t.name.includes('table') || t.name.includes('catalog'))) return true;
                         if (matchedDomains.has('digital_agency') && (t.name.includes('procedures') || t.name.includes('records') || t.name.includes('catalog'))) return true;
                         return false;
@@ -692,9 +723,10 @@ ${freeSlotsText || 'なし'}
             try {
                 if (mcpQuickPromptsRaw) mcpQuickPrompts = JSON.parse(mcpQuickPromptsRaw);
             } catch (_) {}
+            // C-2: Never expose plaintext GEMINI / CLAUDE API keys to widget plugins (server-side proxy only)
             res.json({
-                geminiApiKey: geminiApiKey || process.env.GEMINI_API_KEY || '',
-                claudeApiKey: claudeApiKey || process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY || '',
+                hasGeminiApiKey: Boolean(geminiApiKey || process.env.GEMINI_API_KEY),
+                hasClaudeApiKey: Boolean(claudeApiKey || process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY),
                 aiProvider: aiProvider || 'gemini',
                 globalGeminiModel: globalGeminiModel || 'gemini-3.6-flash',
                 globalClaudeModel: globalClaudeModel || 'claude-sonnet-4-6',
@@ -737,13 +769,13 @@ ${freeSlotsText || 'なし'}
     });
 
     router.post('/knowledge', (req, res) => {
-        const { title, content, tags, input_tokens = 0, output_tokens = 0, pod_id = null } = req.body || {};
+        const { title, content, tags, input_tokens = 0, output_tokens = 0, pod_id = null, model_name = null } = req.body || {};
         if (!title) return res.status(400).json({ error: 'Title is required' });
         const tagsJson = JSON.stringify(tags || []);
         const tokenCount = (Number(input_tokens) || 0) + (Number(output_tokens) || 0);
         db.run(
-            'INSERT INTO knowledge_articles (title, content, tags, author_id, token_count, input_tokens, output_tokens, pod_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            [title, content || '', tagsJson, req.user.id, tokenCount, input_tokens || 0, output_tokens || 0, pod_id || null],
+            'INSERT INTO knowledge_articles (title, content, tags, author_id, token_count, input_tokens, output_tokens, pod_id, model_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [title, content || '', tagsJson, req.user.id, tokenCount, input_tokens || 0, output_tokens || 0, pod_id || null, resolveModelName(model_name, content || '')],
             function (err) {
                 if (err) return res.status(500).json({ error: err.message });
                 res.status(201).json({ id: this.lastID, message: 'Article created successfully' });

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const ChatConfigTab = ({
     chatPresets,
@@ -25,7 +26,7 @@ const ChatConfigTab = ({
         setIsSubmittingFaq(true);
         setFaqMessage({ text: '', type: '' });
         try {
-            const res = await fetch('/api/rag/popular-queries', {
+            const res = await privilegedFetch('/api/rag/popular-queries', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -38,7 +39,7 @@ const ChatConfigTab = ({
                 setNewFaqUsage(10);
                 setFaqMessage({ text: 'FAQを正常に登録しました！', type: 'success' });
                 // Refresh FAQ list
-                const listRes = await fetch('/api/rag/popular-queries/all');
+                const listRes = await privilegedFetch('/api/rag/popular-queries/all');
                 if (listRes.ok) {
                     setRagFaqs(await listRes.json());
                 }
@@ -62,7 +63,7 @@ const ChatConfigTab = ({
         newPresets[chatPresetContext].push({ label: presetLabel, prompt: presetPrompt });
 
         try {
-            const res = await fetch('/api/chat/presets', {
+            const res = await privilegedFetch('/api/chat/presets', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(newPresets)
@@ -125,7 +126,7 @@ const ChatConfigTab = ({
                                             newPresets[chatPresetContext].splice(idx, 1);
                                             setChatPresets(newPresets);
                                             try {
-                                                await fetch('/api/chat/presets', {
+                                                await privilegedFetch('/api/chat/presets', {
                                                     method: 'POST',
                                                     headers: { 'Content-Type': 'application/json' },
                                                     body: JSON.stringify(newPresets)
@@ -262,12 +263,12 @@ const ChatConfigTab = ({
                                                     onBlur={async (e) => {
                                                         if (e.target.value !== faq.query_text) {
                                                             try {
-                                                                await fetch(`/api/rag/popular-queries/${faq.id}`, {
+                                                                await privilegedFetch(`/api/rag/popular-queries/${faq.id}`, {
                                                                     method: 'PUT',
                                                                     headers: { 'Content-Type': 'application/json' },
                                                                     body: JSON.stringify({ query_text: e.target.value })
                                                                 });
-                                                                const res = await fetch('/api/rag/popular-queries/all');
+                                                                const res = await privilegedFetch('/api/rag/popular-queries/all');
                                                                 setRagFaqs(await res.json());
                                                             } catch(err) {}
                                                         }
@@ -289,12 +290,12 @@ const ChatConfigTab = ({
                                                         const val = Number(e.target.value);
                                                         if (val && val !== faq.usage_count) {
                                                             try {
-                                                                await fetch(`/api/rag/popular-queries/${faq.id}`, {
+                                                                await privilegedFetch(`/api/rag/popular-queries/${faq.id}`, {
                                                                     method: 'PUT',
                                                                     headers: { 'Content-Type': 'application/json' },
                                                                     body: JSON.stringify({ query_text: faq.query_text, usage_count: val })
                                                                 });
-                                                                const res = await fetch('/api/rag/popular-queries/all');
+                                                                const res = await privilegedFetch('/api/rag/popular-queries/all');
                                                                 if (res.ok) setRagFaqs(await res.json());
                                                             } catch(err) {}
                                                         }
@@ -310,8 +311,8 @@ const ChatConfigTab = ({
                                                     className="text-red-500 hover:underline"
                                                     onClick={async () => {
                                                         try {
-                                                            await fetch(`/api/rag/popular-queries/${faq.id}`, { method: 'DELETE' });
-                                                            const res = await fetch('/api/rag/popular-queries/all');
+                                                            await privilegedFetch(`/api/rag/popular-queries/${faq.id}`, { method: 'DELETE' });
+                                                            const res = await privilegedFetch('/api/rag/popular-queries/all');
                                                             setRagFaqs(await res.json());
                                                         } catch(err) {}
                                                     }}

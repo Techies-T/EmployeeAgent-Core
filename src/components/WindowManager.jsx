@@ -14,6 +14,7 @@ import KnowledgeBase from '../apps/KnowledgeBase';
 import ExternalWidget from '../apps/ExternalWidget';
 import McpChat from '../apps/McpChat';
 import LiveConcierge from '../apps/LiveConcierge';
+import AuditConsole from '../apps/AuditConsole/AuditConsole';
 import PluginHostFrame from './PluginHostFrame';
 
 
@@ -64,7 +65,14 @@ const WindowManager = ({ windows, onFocus, onClose, onMinimize, onOpen, onUpdate
             case 'finder': return <Finder user={user} onOpen={onOpen} />;
             case 'gemini': return <Gemini user={user} capabilities={capabilities} onOpen={onOpen} {...win.props} />;
             case 'calendar': return <Calendar />;
-            case 'settings': return <SystemSettings user={user} />;
+            case 'settings': return (
+                <SystemSettings
+                    user={user}
+                    onOpen={onOpen}
+                    onOpenApp={(appType) => onOpen && onOpen(appType, appType, appType === 'audit-console' ? 'ZTA 監査コンソール' : appType)}
+                />
+            );
+            case 'audit-console': return <AuditConsole currentUser={user} />;
             case 'browser': return <Browser {...win.props} />;
             case 'html-editor': return <HtmlEditor onOpen={onOpen} {...win.props} />;
             case 'deep-research': return <DeepResearch onOpen={onOpen} capabilities={capabilities} />;

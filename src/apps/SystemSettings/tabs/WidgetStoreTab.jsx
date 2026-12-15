@@ -5,6 +5,7 @@ import PersonalRagTab from './PersonalRagTab';
 import DeepResearchTab from './DeepResearchTab';
 import FinderTab from './FinderTab';
 import LiveConciergeTab from './LiveConciergeTab';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const WIDGET_ICONS = {
     gemini: '💬',
@@ -95,7 +96,7 @@ const WidgetStoreTab = ({
     const fetchPluginsState = async () => {
         setLoading(true);
         try {
-            const res = await fetch('/api/core/plugins');
+            const res = await privilegedFetch('/api/core/plugins');
             if (res.ok) {
                 const data = await res.json();
                 setInstalled(data.installedWidgets || data.installed || []);
@@ -171,7 +172,7 @@ const WidgetStoreTab = ({
             return;
         }
         try {
-            const res = await fetch('/api/core/plugins/install', {
+            const res = await privilegedFetch('/api/core/plugins/install', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -202,7 +203,7 @@ const WidgetStoreTab = ({
         if (!customManifestUrl.trim()) return;
         setInstallingCustom(true);
         try {
-            const res = await fetch('/api/core/plugins/install', {
+            const res = await privilegedFetch('/api/core/plugins/install', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -234,7 +235,7 @@ const WidgetStoreTab = ({
             return;
         }
         try {
-            const res = await fetch('/api/core/plugins/uninstall', {
+            const res = await privilegedFetch('/api/core/plugins/uninstall', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ widgetId })
@@ -255,7 +256,7 @@ const WidgetStoreTab = ({
     const handleCheckWidgetUpdate = async (widgetId) => {
         setUpdatingMap(prev => ({ ...prev, [widgetId]: 'checking' }));
         try {
-            const res = await fetch(`/api/core/plugins/${encodeURIComponent(widgetId)}/check-update`);
+            const res = await privilegedFetch(`/api/core/plugins/${encodeURIComponent(widgetId)}/check-update`);
             const data = await res.json();
             if (!res.ok) {
                 alert(data.error || 'アップデート確認に失敗しました。');
@@ -276,7 +277,7 @@ const WidgetStoreTab = ({
     const handleUpdateWidget = async (widgetId) => {
         setUpdatingMap(prev => ({ ...prev, [widgetId]: 'updating' }));
         try {
-            const res = await fetch(`/api/core/plugins/${encodeURIComponent(widgetId)}/update`, {
+            const res = await privilegedFetch(`/api/core/plugins/${encodeURIComponent(widgetId)}/update`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' }
             });
@@ -313,7 +314,7 @@ const WidgetStoreTab = ({
             return;
         }
         try {
-            const res = await fetch('/api/core/plugins/reset-minimum', {
+            const res = await privilegedFetch('/api/core/plugins/reset-minimum', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' }
             });
@@ -332,7 +333,7 @@ const WidgetStoreTab = ({
 
     const handleGenerateLicense = async (widgetId) => {
         try {
-            const res = await fetch('/api/core/plugins/generate-license', {
+            const res = await privilegedFetch('/api/core/plugins/generate-license', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ widgetId })
