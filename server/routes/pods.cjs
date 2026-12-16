@@ -2,47 +2,65 @@ const express = require('express');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const db = require('../db.cjs');
+const sessionService = require('../services/sessionService.cjs');
 
 const router = express.Router();
 
-// ユーザー情報とRBACポリシーを取得する共通ヘルパー
+const POD_MANAGE_ASSUMED_ROLES = new Set([
+    'knowledge-admin',
+    'knowledge-pdp-editor',
+    'pdp-admin',
+    'root-breakglass'
+]);
+
+function canManagePods(user) {
+    return Boolean(user && user.assumed_role && POD_MANAGE_ASSUMED_ROLES.has(user.assumed_role));
+}
+
+// ユーザー情報とRBACポリシーを取得する共通ヘルパー（M-19/M-31: Zero Standing Privileges & getJwtSecret 統一）
 async function getUserAndPolicy(req) {
-    const token = req.cookies.token;
-    if (!token) return null;
-    
-    try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET || 'secret');
-        const user = await new Promise((resolve, reject) => {
-            db.get("SELECT * FROM users WHERE google_id = ?", [decoded.googleId], (err, row) => {
-                if (err) reject(err);
-                else resolve(row);
-            });
-        });
-        
-        if (!user) return null;
-        
-        const rbacPolicies = JSON.parse(await db.getSetting('RBAC_POLICIES') || '{}');
-        const roles = (user.role || 'user').split(',').map(r => r.trim());
-        
-        let allowed_pods = [];
-        if (roles.includes('admin')) {
-            allowed_pods = ['*'];
-        } else {
-            roles.forEach(r => {
-                const policy = rbacPolicies[r] || {};
-                (policy.allowed_pods || []).forEach(p => {
-                    if (!allowed_pods.includes(p)) allowed_pods.push(p);
+    let user = req.user || null;
+    if (!user) {
+        const cookies = sessionService.extractCookiesFromRequest(req);
+        const token = cookies['__Host-ea_at'] || cookies.ea_at || (req.cookies && req.cookies.token) || cookies.token;
+        if (!token) return null;
+        try {
+            const decoded = jwt.verify(token, sessionService.getJwtSecret(), { algorithms: ['HS256'] });
+            user = await new Promise((resolve, reject) => {
+                const sql = decoded.id
+                    ? "SELECT * FROM users WHERE id = ?"
+                    : "SELECT * FROM users WHERE user_uuid = ?";
+                const param = decoded.id || decoded.user_id || decoded.sub;
+                db.get(sql, [param], (err, row) => {
+                    if (err) reject(err);
+                    else resolve(row);
                 });
             });
+            if (!user) return null;
+            user.assumed_role = null;
+        } catch (e) {
+            console.error("Auth error in pods API:", e.message);
+            return null;
         }
-        
-        const rolePolicy = { allowed_pods };
-        
-        return { user, rolePolicy };
-    } catch (e) {
-        console.error("Auth error in pods API:", e);
-        return null;
     }
+
+    const rbacPolicies = JSON.parse(await db.getSetting('RBAC_POLICIES') || '{}');
+    const effectiveRoles = ['user'];
+    if (user.assumed_role) effectiveRoles.push(user.assumed_role);
+
+    let allowed_pods = [];
+    if (canManagePods(user)) {
+        allowed_pods = ['*'];
+    } else {
+        effectiveRoles.forEach(r => {
+            const policy = rbacPolicies[r] || {};
+            (policy.allowed_pods || []).forEach(p => {
+                if (!allowed_pods.includes(p)) allowed_pods.push(p);
+            });
+        });
+    }
+
+    return { user, rolePolicy: { allowed_pods } };
 }
 
 // GET: アクセス可能なPod一覧の取得
@@ -80,10 +98,8 @@ router.post('/', async (req, res) => {
         if (!authData) return res.status(401).json({ error: 'Not authenticated' });
         
         const { user } = authData;
-        const roles = (user.role || '').split(',').map(r => r.trim());
-        const isAdmin = roles.includes('admin') || (user.allowed_actions && (user.allowed_actions.includes('*') || user.allowed_actions.includes('action:manage_roles')));
-        if (!isAdmin) {
-            return res.status(403).json({ error: 'Podの作成権限がありません。管理者のみ可能です。' });
+        if (!canManagePods(user)) {
+            return res.status(403).json({ error: 'Podの作成には knowledge-admin または pdp-admin の Change Role が必要です。', code: 'CHANGE_ROLE_REQUIRED' });
         }
         
         const { name, description } = req.body;
@@ -115,10 +131,8 @@ router.put('/:id', async (req, res) => {
         if (!authData) return res.status(401).json({ error: 'Not authenticated' });
         
         const { user } = authData;
-        const roles = (user.role || '').split(',').map(r => r.trim());
-        const isAdmin = roles.includes('admin') || (user.allowed_actions && (user.allowed_actions.includes('*') || user.allowed_actions.includes('action:manage_roles')));
-        if (!isAdmin) {
-            return res.status(403).json({ error: 'Podの更新権限がありません。管理者のみ可能です。' });
+        if (!canManagePods(user)) {
+            return res.status(403).json({ error: 'Podの更新には knowledge-admin または pdp-admin の Change Role が必要です。', code: 'CHANGE_ROLE_REQUIRED' });
         }
         
         const { name, description } = req.body;
@@ -153,10 +167,8 @@ router.delete('/:id', async (req, res) => {
         if (!authData) return res.status(401).json({ error: 'Not authenticated' });
         
         const { user } = authData;
-        const roles = (user.role || '').split(',').map(r => r.trim());
-        const isAdmin = roles.includes('admin') || (user.allowed_actions && (user.allowed_actions.includes('*') || user.allowed_actions.includes('action:manage_roles')));
-        if (!isAdmin) {
-            return res.status(403).json({ error: 'Podの削除権限がありません。管理者のみ可能です。' });
+        if (!canManagePods(user)) {
+            return res.status(403).json({ error: 'Podの削除には knowledge-admin または pdp-admin の Change Role が必要です。', code: 'CHANGE_ROLE_REQUIRED' });
         }
         
         const { id } = req.params;

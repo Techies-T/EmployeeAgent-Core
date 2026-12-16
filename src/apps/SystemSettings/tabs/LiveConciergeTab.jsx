@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const LiveConciergeTab = ({ 
     initialConfig = {}, 
@@ -99,7 +100,7 @@ const LiveConciergeTab = ({
         setMessage({ text: '', type: '' });
 
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({

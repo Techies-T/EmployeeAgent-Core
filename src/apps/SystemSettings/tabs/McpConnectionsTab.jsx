@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const DOMAIN_KEY_OPTIONS = [
     { value: '', label: '🔍 自動判定 (mcp-harness.yaml のキーワード・URLルールに従う)' },
@@ -152,7 +153,7 @@ const McpConnectionsTab = ({
     const fetchServers = async () => {
         setIsLoading(true);
         try {
-            const res = await fetch('/api/mcp/servers');
+            const res = await privilegedFetch('/api/mcp/servers');
             if (res.ok) {
                 const data = await res.json();
                 setServers(data);
@@ -166,7 +167,7 @@ const McpConnectionsTab = ({
 
     const fetchHarnessYaml = async () => {
         try {
-            const res = await fetch('/api/mcp/servers/harness');
+            const res = await privilegedFetch('/api/mcp/servers/harness');
             if (res.ok) {
                 const data = await res.json();
                 setHarnessYaml(data.yaml || '');
@@ -180,7 +181,7 @@ const McpConnectionsTab = ({
 
     const fetchMcpPdpPolicies = async () => {
         try {
-            const res = await fetch('/api/core/pdp');
+            const res = await privilegedFetch('/api/core/pdp');
             if (res.ok) {
                 const data = await res.json();
                 const loadedPdp = data.pdp || data.policies || {};
@@ -208,12 +209,12 @@ const McpConnectionsTab = ({
     const handleActivateMcpRolePreset = async (presetKey) => {
         if (!presetKey) return;
         try {
-            const res = await fetch('/api/core/pdp', {
+            const res = await privilegedFetch('/api/core/pdp', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ applyPresetKey: presetKey })
             });
-            const data = await res.json();
+            const data = await res.json().catch(() => ({}));
             if (res.ok && data.pdp) {
                 setPdpPolicies(data.pdp);
                 setSimSelectedRoleKey(presetKey);
@@ -222,6 +223,9 @@ const McpConnectionsTab = ({
                 }
                 setPresetNotice(`✅ MCP ロール「${mcpPresets[presetKey]?.displayName || presetKey}」を追加し、テスト対象に選択しました`);
                 setTimeout(() => setPresetNotice(''), 4000);
+            } else if (res.status === 403) {
+                setPresetNotice('⚠️ 直接のプリセット書込は廃止されました。「ZTA ロール & 権限ビルダー」または「ワークスペース PDP & JIT 申請」タブから版管理付きで適用してください。');
+                setTimeout(() => setPresetNotice(''), 6000);
             }
         } catch (e) {
             console.error('Failed to activate MCP role preset:', e);
@@ -234,7 +238,7 @@ const McpConnectionsTab = ({
         if (scenarioOverride) setSimScenario(scenarioOverride);
         setSimRunning(true);
         try {
-            const res = await fetch('/api/core/pdp/simulate', {
+            const res = await privilegedFetch('/api/core/pdp/simulate', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -243,7 +247,15 @@ const McpConnectionsTab = ({
                     draftPolicies: pdpPolicies
                 })
             });
-            const data = await res.json();
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                setSimResult({
+                    allowed: false,
+                    decision: 'ERROR',
+                    reason: data.error || data.message || `権限エラー (HTTP ${res.status})`
+                });
+                return;
+            }
             setSimResult(data);
         } catch (err) {
             setSimResult({
@@ -258,7 +270,7 @@ const McpConnectionsTab = ({
 
     const fetchAuroraRdsConfig = async () => {
         try {
-            const res = await fetch('/api/mcp/aurora-rds/config');
+            const res = await privilegedFetch('/api/mcp/aurora-rds/config');
             if (res.ok) {
                 const data = await res.json();
                 if (data.config) {
@@ -275,13 +287,13 @@ const McpConnectionsTab = ({
         fetchHarnessYaml();
         fetchMcpPdpPolicies();
         fetchAuroraRdsConfig();
-    }, []);
+    }, [user?.assumed_role, user?.role_session_id]);
 
     const handleSaveHarnessYaml = async () => {
         setIsSavingHarness(true);
         setHarnessStatusMsg(null);
         try {
-            const res = await fetch('/api/mcp/servers/harness', {
+            const res = await privilegedFetch('/api/mcp/servers/harness', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ yaml: harnessYaml })
@@ -316,7 +328,7 @@ const McpConnectionsTab = ({
         setIsSavingHarness(true);
         setHarnessStatusMsg(null);
         try {
-            const res = await fetch('/api/mcp/servers/harness/reset', { method: 'POST' });
+            const res = await privilegedFetch('/api/mcp/servers/harness/reset', { method: 'POST' });
             const data = await res.json();
             if (res.ok && data.success) {
                 setHarnessYaml(data.yaml || '');
@@ -362,7 +374,7 @@ const McpConnectionsTab = ({
         setIsSavingAurora(true);
         setAuroraSaveNotice(null);
         try {
-            const res = await fetch('/api/mcp/aurora-rds/config', {
+            const res = await privilegedFetch('/api/mcp/aurora-rds/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -401,7 +413,7 @@ const McpConnectionsTab = ({
         setIsTestingAurora(true);
         setAuroraTestResult(null);
         try {
-            const res = await fetch('/api/mcp/aurora-rds/test', {
+            const res = await privilegedFetch('/api/mcp/aurora-rds/test', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -503,7 +515,7 @@ const McpConnectionsTab = ({
         setTestResult(null);
 
         try {
-            const res = await fetch('/api/mcp/servers/test', {
+            const res = await privilegedFetch('/api/mcp/servers/test', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(formData)
@@ -526,7 +538,7 @@ const McpConnectionsTab = ({
     const handleTestExisting = async (id) => {
         setTestingServerId(id);
         try {
-            const res = await fetch(`/api/mcp/servers/${id}/test`, { method: 'POST' });
+            const res = await privilegedFetch(`/api/mcp/servers/${id}/test`, { method: 'POST' });
             const data = await res.json();
             if (res.ok && data.success) {
                 const toolList = data.tools && data.tools.length > 0 ? `\n\n【利用可能ツール一覧】\n・${data.tools.join('\n・')}` : '';
@@ -563,7 +575,7 @@ const McpConnectionsTab = ({
                 }
                 : formData;
             
-            const res = await fetch(url, {
+            const res = await privilegedFetch(url, {
                 method,
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
@@ -585,7 +597,7 @@ const McpConnectionsTab = ({
     const handleDelete = async (id) => {
         if (!confirm('Are you sure you want to delete this MCP Server connection?')) return;
         try {
-            const res = await fetch(`/api/mcp/servers/${id}`, { method: 'DELETE' });
+            const res = await privilegedFetch(`/api/mcp/servers/${id}`, { method: 'DELETE' });
             if (res.ok) {
                 fetchServers();
             }
@@ -960,12 +972,20 @@ const McpConnectionsTab = ({
                                     <div className="flex items-center justify-between gap-2">
                                         <div className="flex items-center gap-2">
                                             <span className={`px-2.5 py-0.5 rounded text-xs font-extrabold ${
-                                                simResult.allowed ? 'bg-emerald-500 text-slate-950' : 'bg-rose-500 text-white'
+                                                simResult.decision === 'ERROR'
+                                                    ? 'bg-amber-500 text-slate-950'
+                                                    : simResult.allowed
+                                                        ? 'bg-emerald-500 text-slate-950'
+                                                        : 'bg-rose-500 text-white'
                                             }`}>
-                                                {simResult.allowed ? '✅ PERMIT (Gateway 通過・実行許可)' : '🚫 DENY (MCP-ZTA-Gateway ブロック)'}
+                                                {simResult.decision === 'ERROR'
+                                                    ? '⚠️ ERROR (実行エラー / 権限不足)'
+                                                    : simResult.allowed
+                                                        ? '✅ PERMIT (Gateway 通過・実行許可)'
+                                                        : '🚫 DENY (MCP-ZTA-Gateway ブロック)'}
                                             </span>
                                             <span className="text-xs font-mono text-slate-300">
-                                                判定ステージ: {simResult.stage}
+                                                判定ステージ: {simResult.stage || (simResult.decision === 'ERROR' ? 'ERROR' : '-')}
                                             </span>
                                         </div>
                                         {simResult.grant && (
@@ -1010,7 +1030,15 @@ const McpConnectionsTab = ({
                     {mcpQuickPrompts.map((prompt, index) => (
                         <div key={index} className="flex flex-col gap-2 p-3 bg-gray-50 border border-gray-200 rounded-lg relative group">
                             <button
-                                onClick={() => setMcpQuickPrompts(prev => prev.filter((_, i) => i !== index))}
+                                onClick={() => {
+                                    const nextPrompts = mcpQuickPrompts.filter((_, i) => i !== index);
+                                    setMcpQuickPrompts(nextPrompts);
+                                    privilegedFetch('/api/config', {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ mcpQuickPrompts: nextPrompts })
+                                    }).catch((err) => console.warn('Immediate quick prompt delete sync failed:', err));
+                                }}
                                 className="absolute top-2 right-2 w-6 h-6 rounded bg-white border border-gray-200 text-gray-400 hover:text-red-500 hover:border-red-200 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all shadow-sm"
                                 title="Remove prompt"
                             >
@@ -1072,9 +1100,15 @@ const McpConnectionsTab = ({
                             <button
                                 onClick={() => {
                                     if (!newPromptLabel || !newPromptText) return;
-                                    setMcpQuickPrompts([...mcpQuickPrompts, { label: newPromptLabel, prompt: newPromptText }]);
+                                    const nextPrompts = [...mcpQuickPrompts, { label: newPromptLabel, prompt: newPromptText }];
+                                    setMcpQuickPrompts(nextPrompts);
                                     setNewPromptLabel('');
                                     setNewPromptText('');
+                                    privilegedFetch('/api/config', {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ mcpQuickPrompts: nextPrompts })
+                                    }).catch((err) => console.warn('Immediate quick prompt add sync failed:', err));
                                 }}
                                 disabled={!newPromptLabel || !newPromptText}
                                 className="px-3 py-1.5 bg-indigo-600 text-white rounded text-xs font-medium hover:bg-indigo-700 disabled:opacity-50 transition-colors"

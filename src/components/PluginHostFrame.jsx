@@ -16,9 +16,28 @@ function extractOriginInstance(candidate) {
     }
 }
 
+/**
+ * C-4 / Modern Web Guidance:
+ * `sandbox="allow-scripts allow-forms"`（`allow-same-origin` なし）で隔離されたプラグイン iframe は
+ * 不透明オリジン（`'null'`）となるため、`event.source === expectedWindow`（当該 iframe の一意な WindowProxy）を
+ * 必須条件として検証し、非 `'null'` オリジンの場合は `trustedUrlString` との完全一致も併せて強制する。
+ */
+const ALLOWED_PLUGIN_OPEN_APPS = new Set([
+    'browser',
+    'live-concierge',
+    'finder',
+    'knowledge-base',
+    'mcp-chat',
+    'gemini'
+]);
+
 function isVerifiedPluginOrigin(event, expectedWindow, trustedUrlString) {
     if (!expectedWindow || event.source !== expectedWindow) {
         return false;
+    }
+    // sandbox="allow-scripts allow-forms" により不透明オリジン ('null') で動作する隔離プラグインを許可
+    if (event.origin === 'null') {
+        return true;
     }
     try {
         if ('Origin' in globalThis) {
@@ -118,7 +137,12 @@ const PluginHostFrame = ({
         const tok = tokenToSend || agentTokenRef.current;
         if (!win || !tok) return;
 
-        // Modern Web Guidance (`security` §1.5): Always specify exact targetOrigin, never wildcard '*'
+        // sandbox="allow-scripts allow-forms"（allow-same-origin なし）の不透明オリジン iframe へも
+        // postMessage を届けるため、専用 MessageChannel または対象 contentWindow 限定で送信する
+        // （送信するトークンは対象 widgetId 専用 aud の短命 A2A トークンのみであり、x-assumed-role-token は一切含まない）
+        const postTargetOrigin = trustedTargetOrigin && trustedTargetOrigin !== window.location.origin
+            ? trustedTargetOrigin
+            : '*';
         win.postMessage(
             {
                 type: 'ZTA_AUTH_TOKEN',
@@ -139,7 +163,7 @@ const PluginHostFrame = ({
                     } : null
                 }
             },
-            trustedTargetOrigin
+            postTargetOrigin
         );
         if (pluginParams && Object.keys(pluginParams).length > 0) {
             win.postMessage(
@@ -147,7 +171,7 @@ const PluginHostFrame = ({
                     type: 'EA_WIDGET_PROPS',
                     props: pluginParams
                 },
-                trustedTargetOrigin
+                postTargetOrigin
             );
         }
     }, [cleanWidgetId, widgetLevel, capabilities, user, pluginParams, trustedTargetOrigin]);
@@ -240,11 +264,11 @@ const PluginHostFrame = ({
                 return;
             }
 
-            // 3.5. Launch another EA-Core app from plugin (e.g. McpChat opening Browser or LiveConcierge)
+            // 3.5. Launch another EA-Core app from plugin (m-7: allowlisted non-admin apps only)
             if (data.type === 'EA_OPEN_APP' && onOpen) {
                 const { windowId, appType, title: appTitle, props = {} } = data.payload || {};
-                if (windowId && appType) {
-                    onOpen(windowId, appType, appTitle || appType, props);
+                if (windowId && appType && ALLOWED_PLUGIN_OPEN_APPS.has(String(appType))) {
+                    onOpen(String(windowId).slice(0, 80), String(appType), String(appTitle || appType).slice(0, 120), props);
                 }
                 return;
             }
@@ -285,7 +309,8 @@ const PluginHostFrame = ({
                     src={resolvedSrc}
                     title={title}
                     className="w-full h-full border-0"
-                    sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox"
+                    sandbox="allow-scripts allow-forms"
+                    referrerPolicy="no-referrer"
                     onLoad={() => {
                         setIsLoading(false);
                         sendInitContextToIframe();

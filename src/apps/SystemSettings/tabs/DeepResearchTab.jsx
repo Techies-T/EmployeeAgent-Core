@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const DeepResearchTab = ({
     models = [],
@@ -19,13 +20,13 @@ const DeepResearchTab = ({
 
     const loadWorkflows = () => {
         setIsLoading(true);
-        fetch('/api/research/workflows')
+        privilegedFetch('/api/research/workflows')
             .then(res => res.json())
             .then(data => {
                 if (data.workflows) {
                     setWorkflows(data.workflows);
                 }
-                return fetch('/api/config');
+                return privilegedFetch('/api/config');
             })
             .then(res => res.json())
             .then(configData => {
@@ -42,7 +43,7 @@ const DeepResearchTab = ({
     };
 
     const loadPods = () => {
-        fetch('/api/pods')
+        privilegedFetch('/api/pods')
             .then(res => res.json())
             .then(data => {
                 if (data.pods) setPods(data.pods);
@@ -72,7 +73,7 @@ const DeepResearchTab = ({
     const handleSetDefault = async (id) => {
         if (!isManager) return;
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ defaultWorkflowId: id })
@@ -144,7 +145,7 @@ const DeepResearchTab = ({
         setError('');
 
         try {
-            const res = await fetch('/api/research/workflows', {
+            const res = await privilegedFetch('/api/research/workflows', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(editingWorkflow)
@@ -168,7 +169,7 @@ const DeepResearchTab = ({
         setError('');
 
         try {
-            const res = await fetch(`/api/research/workflows/${id}`, {
+            const res = await privilegedFetch(`/api/research/workflows/${id}`, {
                 method: 'DELETE'
             });
             const data = await res.json();

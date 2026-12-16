@@ -15,8 +15,8 @@ const DEFAULT_HARNESS_CONFIG = {
             icon: '📚',
             isBuiltInKnowledge: true,
             match_patterns: ['knowledge', '/api/mcp/knowledge'],
-            trigger_keywords: ['ナレッジ', 'マニュアル', '社内規程', 'インプットトークン', 'アウトプットトークン', 'トークン', 'token', '著者', 'author', '投稿数', '記事', 'クロス集計', 'crosstab'],
-            routing_instruction: '著者別・期間別の記事投稿数やインプット/アウトプットトークンのクロス集計では、必ず Knowledge Base MCP を呼び出してください。'
+            trigger_keywords: ['ナレッジ', 'マニュアル', '社内規程', 'インプットトークン', 'アウトプットトークン', 'トークン', 'token', '著者', 'author', '投稿数', '記事', 'クロス集計', 'crosstab', 'モデル別', 'AI活用', 'AI利用', 'know-who', 'knowwho', 'Know-Who', '知見', '詳しい人', '専門', 'エキスパート', '属人化'],
+            routing_instruction: '著者別・期間別の記事投稿数やインプット/アウトプットトークンのクロス集計では、必ず Knowledge Base MCP を呼び出してください。著者×AIモデル別の投稿数・トークン集計（モデル別/AI活用状況/AI利用状況）には get_ai_usage_by_author_and_model を、「誰がどの分野に詳しいか」「専門家/エキスパート/詳しい人」「Know-Who」「知見」「属人化トピック」の分析には analyze_know_who（topicKeyword でキーワード指定可）を必ず使用してください。'
         },
         npb_baseball: {
             category: 'プロ野球データ分析 (球団・選手DB)',

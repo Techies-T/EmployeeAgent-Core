@@ -333,12 +333,19 @@ router.post('/ai-routing', async (req, res) => {
     }
 });
 
-// 7. GET /api/core/pdp - 次世代 ZTA Universal Role Builder & PDP ポリシー取得
+// 7. GET /api/core/pdp - 次世代 ZTA Universal Role Builder & PDP ポリシー取得（M-17: pdp-admin / audit-admin / root-breakglass 限定）
 router.get('/pdp', async (req, res) => {
+    const assumedRole = req.user?.assumed_role || null;
+    if (!['pdp-admin', 'audit-admin', 'mcp-admin', 'mcp-pdp-editor', 'knowledge-admin', 'knowledge-pdp-editor', 'root-breakglass'].includes(assumedRole)) {
+        return res.status(403).json({
+            error: 'PDP ポリシーの閲覧には pdp-admin / audit-admin / mcp-admin / knowledge-admin / *-pdp-editor の Change Role が必要です。',
+            code: 'PDP_READ_FORBIDDEN'
+        });
+    }
     try {
         const rawPolicies = JSON.parse((await db.getSetting('RBAC_POLICIES')) || '{}');
         const mcpServers = await new Promise((resolve) => {
-            db.all("SELECT id, name, endpoint_url, token_url, client_id, connection_mode, domain_key FROM mcp_servers ORDER BY created_at ASC", [], (err, rows) => {
+            db.all("SELECT id, name, endpoint_url, token_url, client_id, connection_mode, domain_key, workspace_id FROM mcp_servers ORDER BY created_at ASC", [], (err, rows) => {
                 resolve(err ? [] : (rows || []));
             });
         });
@@ -354,6 +361,55 @@ router.get('/pdp', async (req, res) => {
         const knownMcpIds = mcpServers.map(s => s.id);
         const hydratedPolicies = ztaPdpService.hydrateAllPolicies(rawPolicies, knownMcpIds, installedWidgetIds);
         const activePresets = ztaPdpService.filterRolePresetsByInstalledWidgets(installedWidgetIds);
+
+        // R-S4 / R2-S2: mcp-admin / mcp-pdp-editor には MCP ドメインに属する項目のみ返す（hydrate 後の実体キー mcp_scopes / mcp_rules / grants に整合）
+        if (['mcp-admin', 'mcp-pdp-editor'].includes(assumedRole)) {
+            const sessionWs = req.user?.workspace_id || null;
+            const scopedMcpServers = sessionWs
+                ? mcpServers.filter((s) => s.workspace_id && String(s.workspace_id) === String(sessionWs))
+                : mcpServers;
+            const mcpOnlyPolicies = {};
+            for (const [roleKey, pol] of Object.entries(hydratedPolicies || {})) {
+                mcpOnlyPolicies[roleKey] = {
+                    name: pol.name,
+                    description: pol.description,
+                    mcp_scopes: pol.mcp_scopes || [],
+                    mcp_rules: pol.mcp_rules || {},
+                    grants: (pol.grants || []).filter((g) => g.resource_type === 'mcp_server')
+                };
+            }
+            return res.json({
+                pdp: mcpOnlyPolicies,
+                policies: mcpOnlyPolicies,
+                presets: activePresets,
+                rolePresets: activePresets,
+                mcpServers: scopedMcpServers
+            });
+        }
+
+        // B4-1: knowledge-admin / knowledge-pdp-editor には knowledge / rag 系 grant と ragFolders のみ返す
+        if (['knowledge-admin', 'knowledge-pdp-editor'].includes(assumedRole)) {
+            const sessionWs = req.user?.workspace_id || null;
+            const scopedRagFolders = sessionWs
+                ? (ragFolders || []).filter((f) => !f.workspace_id || String(f.workspace_id) === String(sessionWs))
+                : ragFolders;
+            const knowledgeOnlyPolicies = {};
+            for (const [roleKey, pol] of Object.entries(hydratedPolicies || {})) {
+                knowledgeOnlyPolicies[roleKey] = {
+                    name: pol.name,
+                    description: pol.description,
+                    allowed_rag_folders: pol.allowed_rag_folders || [],
+                    grants: (pol.grants || []).filter((g) => g.resource_type === 'knowledge_space')
+                };
+            }
+            return res.json({
+                pdp: knowledgeOnlyPolicies,
+                policies: knowledgeOnlyPolicies,
+                presets: activePresets,
+                rolePresets: activePresets,
+                ragFolders: scopedRagFolders
+            });
+        }
 
         res.json({
             pdp: hydratedPolicies,
@@ -373,87 +429,23 @@ router.get('/pdp', async (req, res) => {
     }
 });
 
-// 8. POST /api/core/pdp - 次世代 ZTA Universal Role Builder ポリシーの保存 & レガシー互換コンパイル
-router.post('/pdp', async (req, res) => {
-    if (!hasAdminOrSettingPerm(req.user)) {
-        return res.status(403).json({ error: 'ロール・権限の管理権限 (action:manage_roles) が必要です' });
-    }
-
-    try {
-        const mcpServers = await new Promise((resolve) => {
-            db.all("SELECT id FROM mcp_servers", [], (err, rows) => {
-                resolve(err ? [] : (rows || []));
-            });
-        });
-        const knownMcpIds = mcpServers.map(s => s.id);
-        const catalogData = await pluginManager.getFullPluginCatalog();
-        const installedWidgetIds = (catalogData.installedWidgets || []).map(w => typeof w === 'string' ? w : w.id);
-
-        let targetPolicies = req.body.policies || req.body.pdp;
-
-        if (req.body.applyPresetKey) {
-            const presetKey = req.body.applyPresetKey;
-            const preset = ztaPdpService.ROLE_PRESET_TEMPLATES[presetKey];
-            if (!preset) {
-                return res.status(400).json({ error: `未定義のロールプリセットです: ${presetKey}` });
-            }
-            const currentRaw = JSON.parse((await db.getSetting('RBAC_POLICIES')) || '{}');
-            const hydratedCurrent = ztaPdpService.hydrateAllPolicies(currentRaw, knownMcpIds, installedWidgetIds);
-            targetPolicies = {
-                ...hydratedCurrent,
-                [presetKey]: {
-                    ...preset,
-                    _grantsAuthoritative: Array.isArray(preset.grants)
-                }
-            };
-        }
-
-        if (!targetPolicies || typeof targetPolicies !== 'object') {
-            return res.status(400).json({ error: 'ポリシーデータが含まれていません' });
-        }
-        if (!targetPolicies.admin) {
-            targetPolicies.admin = ztaPdpService.hydrateRolePolicy('admin', {});
-        }
-
-        const compiledPolicies = {};
-        for (const [roleKey, roleData] of Object.entries(targetPolicies)) {
-            compiledPolicies[roleKey] = ztaPdpService.compileRolePolicy(roleKey, {
-                ...roleData,
-                _grantsAuthoritative: Boolean(roleData._grantsAuthoritative),
-                _knownMcpIds: knownMcpIds,
-                _installedWidgetIds: installedWidgetIds
-            });
-            delete compiledPolicies[roleKey]._knownMcpIds;
-            delete compiledPolicies[roleKey]._installedWidgetIds;
-            delete compiledPolicies[roleKey]._grantsAuthoritative;
-        }
-
-        await db.setSetting('RBAC_POLICIES', JSON.stringify(compiledPolicies));
-
-        await auditDb.logEvent({
-            userId: req.user?.id || null,
-            userEmail: req.user?.email || null,
-            eventType: 'rbac_pdp_updated',
-            action: 'POST /api/core/pdp',
-            status: 'success',
-            req,
-            details: { roles: Object.keys(compiledPolicies), appliedPreset: req.body.applyPresetKey || null }
-        });
-
-        res.json({
-            success: true,
-            pdp: compiledPolicies,
-            policies: compiledPolicies,
-            rbacPolicies: compiledPolicies
-        });
-    } catch (err) {
-        console.error('[CorePlugins] POST /pdp error:', err);
-        res.status(500).json({ error: 'ZTA PDPポリシーの保存に失敗しました' });
-    }
+// 8. POST /api/core/pdp - M-17: 廃止（JIT・版管理・SoD を迂回する RBAC_POLICIES 直接上書きを全面禁止）
+router.post('/pdp', (req, res) => {
+    return res.status(403).json({
+        error: 'POST /api/core/pdp による RBAC_POLICIES 直接上書きは廃止されました。Change Role および JIT リース取得の上、/api/pdp/policies を使用してください。',
+        code: 'PDP_GOVERNANCE_REQUIRED'
+    });
 });
 
-// 9. POST /api/core/pdp/simulate - 1クリック ZTA PEP ロール権限シミュレーター (Dry-Run 検証)
+// 9. POST /api/core/pdp/simulate - 1クリック ZTA PEP ロール権限シミュレーター（M-17: pdp-admin / audit-admin 限定）
 router.post('/pdp/simulate', async (req, res) => {
+    const assumedRole = req.user?.assumed_role || null;
+    if (!['pdp-admin', 'audit-admin', 'mcp-admin', 'mcp-pdp-editor', 'root-breakglass'].includes(assumedRole)) {
+        return res.status(403).json({
+            error: 'PDP シミュレーションの実行には pdp-admin / audit-admin / mcp-admin の Change Role が必要です。',
+            code: 'PDP_SIMULATE_FORBIDDEN'
+        });
+    }
     try {
         const { roleKeys = [], scenario = {}, draftPolicies = null } = req.body || {};
         const mcpServers = await new Promise((resolve) => {

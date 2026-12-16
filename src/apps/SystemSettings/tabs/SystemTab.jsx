@@ -1,4 +1,5 @@
 import React from 'react';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const SystemTab = ({
     geminiApiKey,
@@ -372,7 +373,7 @@ const SystemTab = ({
                                 type="button"
                                 onClick={async () => {
                                     try {
-                                        const res = await fetch('/api/gemma/models');
+                                        const res = await privilegedFetch('/api/gemma/models');
                                         const data = await res.json();
                                         if (data.models && data.models.length > 0) {
                                             alert(`利用可能なローカルモデル:\n${data.models.map(m => `・ ${m.name} (${(m.size / 1e9).toFixed(1)} GB)`).join('\n')}`);
@@ -419,7 +420,7 @@ const SystemTab = ({
                             type="button"
                             onClick={async () => {
                                 try {
-                                    const res = await fetch('/api/gemma/models');
+                                    const res = await privilegedFetch('/api/gemma/models');
                                     if (res.ok) {
                                         alert('✅ ローカル Gemma 4 (Ollama) との接続に成功しました！');
                                     } else {

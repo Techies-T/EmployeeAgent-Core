@@ -175,9 +175,39 @@ Output guidelines:
 
 // Active SSE transport sessions map
 const transports = new Map();
+const jwt = require('jsonwebtoken');
+const sessionService = require('../services/sessionService.cjs');
 
-// SSE endpoint
-router.get('/sse', async (req, res) => {
+// M-30: ZTA OAuth JWT A2A 認証ミドルウェア（Gemma MCP 専用 aud: 'mcp:gemma'、Bearer ヘッダ必須）
+function verifyZtaGemmaMcpAuth(req, res, next) {
+    const authHeader = req.headers && req.headers.authorization;
+    if (!authHeader || !/^Bearer\s+/i.test(authHeader)) {
+        res.set('WWW-Authenticate', 'Bearer realm="gemma-mcp"');
+        return res.status(401).json({ error: 'Unauthorized', message: 'Missing Bearer agent_token' });
+    }
+    const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+    try {
+        const decoded = jwt.verify(token, sessionService.getJwtSecret(), { algorithms: ['HS256'] });
+        if (!decoded || decoded.type !== 'agent_token') {
+            return res.status(401).json({ error: 'Unauthorized', message: 'Invalid token type (agent_token required)' });
+        }
+        const allowedAuds = new Set(['mcp:gemma', 'app:gemma-local']);
+        if (!decoded.aud || typeof decoded.aud !== 'string' || !allowedAuds.has(decoded.aud)) {
+            return res.status(403).json({ error: 'Forbidden', message: 'Invalid audience for Gemma MCP (expected mcp:gemma)' });
+        }
+        req.ztaClaims = decoded;
+        return next();
+    } catch (err) {
+        res.set('WWW-Authenticate', 'Bearer realm="gemma-mcp"');
+        return res.status(401).json({
+            error: 'Unauthorized',
+            message: err.name === 'TokenExpiredError' ? 'Token expired' : 'Invalid token'
+        });
+    }
+}
+
+// SSE endpoint (ZTA OAuth JWT A2A protected)
+router.get('/sse', verifyZtaGemmaMcpAuth, async (req, res) => {
     console.log('[Gemma 4 MCP] SSE connection requested.');
     const transport = new SSEServerTransport('/api/mcp/gemma/message', res);
     const server = createGemmaMcpServer();
@@ -205,7 +235,7 @@ const handlePost = async (req, res) => {
     await transport.handlePostMessage(req, res, req.body);
 };
 
-router.post('/message', handlePost);
-router.post('/messages', handlePost);
+router.post('/message', verifyZtaGemmaMcpAuth, handlePost);
+router.post('/messages', verifyZtaGemmaMcpAuth, handlePost);
 
 module.exports = router;

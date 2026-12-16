@@ -60,6 +60,7 @@ const LiveConcierge = ({ onOpen: _onOpen, user: _user, initialKnowledgeId, initi
 
     // インスタンス Refs
     const wsRef = useRef(null);
+    const dashboardIframeRef = useRef(null);
     const audioRecorderRef = useRef(null);
     const audioPlayerRef = useRef(null);
     const screenCaptureRef = useRef(null);
@@ -154,11 +155,29 @@ const LiveConcierge = ({ onOpen: _onOpen, user: _user, initialKnowledgeId, initi
         }
     }, [initialRawHtml, triggerTs]);
 
-    // 内蔵 HTML/SVG ダッシュボード iframe 内のタブクリックイベントを受信し、AI音声解説と同期
+    const latestDashboardHtmlRef = useRef('');
+    const postDashboardHtmlToSandbox = React.useCallback(() => {
+        if (dashboardIframeRef.current?.contentWindow && latestDashboardHtmlRef.current) {
+            dashboardIframeRef.current.contentWindow.postMessage(
+                { type: 'EA_SANDBOX_RENDER', html: latestDashboardHtmlRef.current },
+                '*'
+            );
+        }
+    }, []);
+
+    // 内蔵 HTML/SVG ダッシュボード iframe 内の READY 通知およびタブクリックイベントを受信し、AI音声解説と同期 (m-1 / R-1b: source 検証 & 長さ制限)
     useEffect(() => {
         const handleIframeMessage = (event) => {
-            if (event.data && event.data.type === 'EA_LIVE_TAB_CHANGED' && event.data.tabName) {
-                const tabName = String(event.data.tabName).trim();
+            if (!dashboardIframeRef.current || event.source !== dashboardIframeRef.current.contentWindow) {
+                return;
+            }
+            if (event.data && event.data.type === 'EA_SANDBOX_READY') {
+                postDashboardHtmlToSandbox();
+                return;
+            }
+            if (event.data && event.data.type === 'EA_LIVE_TAB_CHANGED' && typeof event.data.tabName === 'string') {
+                const tabName = event.data.tabName.replace(/[\r\n\0]/g, ' ').trim().slice(0, 64);
+                if (!tabName) return;
                 setActiveDashboardTab(tabName);
                 setStatusMessage(`ダッシュボードの「${tabName}」タブを表示中`);
                 setTranscripts(prev => [
@@ -180,7 +199,7 @@ const LiveConcierge = ({ onOpen: _onOpen, user: _user, initialKnowledgeId, initi
         };
         window.addEventListener('message', handleIframeMessage);
         return () => window.removeEventListener('message', handleIframeMessage);
-    }, []);
+    }, [postDashboardHtmlToSandbox]);
 
     const handleSelectKnowledge = (knowledgeId, isSwitch = false) => {
         setSelectedKnowledgeId(knowledgeId);
@@ -624,7 +643,7 @@ const LiveConcierge = ({ onOpen: _onOpen, user: _user, initialKnowledgeId, initi
         }
     };
 
-    // 内蔵 HTML/SVG ダッシュボード用の srcDoc 生成（タブ操作検知ブリッジ & 未完結タグ補完付き）
+    // R-1b: 専用サンドボックスフレーム (/sandbox-preview-frame) 用の HTML 生成（再描画・タブ操作検知ブリッジ & 未完結タグ補完付き）
     const preparedDashboardHtml = React.useMemo(() => {
         const raw = currentKnowledge?.rawHtml;
         if (!raw) return '';
@@ -637,6 +656,13 @@ const LiveConcierge = ({ onOpen: _onOpen, user: _user, initialKnowledgeId, initi
 
         const bridgeScript = `
 <script>
+window.addEventListener('message', function(e) {
+    if (e.source === window.parent && e.data && e.data.type === 'EA_SANDBOX_RENDER' && typeof e.data.html === 'string') {
+        document.open();
+        document.write(e.data.html);
+        document.close();
+    }
+});
 window.onerror = function(msg) {
     setTimeout(function() {
         var panels = document.querySelectorAll('[id^="content-"], [id^="tab-content-"]');
@@ -694,6 +720,13 @@ window.onerror = function(msg) {
         }
         return bridgeScript + sanitized;
     }, [currentKnowledge?.rawHtml]);
+
+    useEffect(() => {
+        latestDashboardHtmlRef.current = preparedDashboardHtml || '';
+        if (preparedDashboardHtml && !isScreenActive) {
+            postDashboardHtmlToSandbox();
+        }
+    }, [preparedDashboardHtml, isScreenActive, postDashboardHtmlToSandbox]);
 
     return (
         <div 
@@ -897,10 +930,13 @@ window.onerror = function(msg) {
                     <div className="flex-1 min-h-0 w-full relative flex items-center justify-center bg-black/50">
                         {preparedDashboardHtml && !isScreenActive ? (
                             <iframe
+                                ref={dashboardIframeRef}
                                 title={currentKnowledge?.title || 'Knowledge HTML/SVG Dashboard'}
-                                srcDoc={preparedDashboardHtml}
+                                src="/sandbox-preview-frame"
+                                onLoad={postDashboardHtmlToSandbox}
                                 className="w-full h-full border-0 bg-white"
-                                sandbox="allow-scripts allow-same-origin"
+                                sandbox="allow-scripts"
+                                referrerPolicy="no-referrer"
                             />
                         ) : isScreenActive && screenPreviewUrl ? (
                             <>

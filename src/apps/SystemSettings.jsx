@@ -8,7 +8,8 @@ import McpConnectionsTab from './SystemSettings/tabs/McpConnectionsTab';
 import ChatConfigTab from './SystemSettings/tabs/ChatConfigTab';
 import UsersTab from './SystemSettings/tabs/UsersTab';
 import RolesTab from './SystemSettings/tabs/RolesTab';
-import SecurityLogsTab from './SystemSettings/tabs/SecurityLogsTab';
+import TenantGovernanceTab from './SystemSettings/tabs/TenantGovernanceTab';
+import WorkspacePdpTab from './SystemSettings/tabs/WorkspacePdpTab';
 import PodsTab from './SystemSettings/tabs/PodsTab';
 import WorkPolicyTab from './SystemSettings/tabs/WorkPolicyTab';
 import FinderTab from './SystemSettings/tabs/FinderTab';
@@ -18,11 +19,31 @@ import AiHubTab from './SystemSettings/tabs/AiHubTab';
 import WidgetStoreTab from './SystemSettings/tabs/WidgetStoreTab';
 import ZtaPolicyMatrixTab from './SystemSettings/tabs/ZtaPolicyMatrixTab';
 import pkg from '../../package.json';
+import { privilegedFetch } from '../utils/privilegedFetch';
 
-const SystemSettings = ({ user }) => {
+const SystemSettings = ({ user, onOpenApp }) => {
+    const handleOpenAuditConsole = () => {
+        if (typeof onOpenApp === 'function') {
+            onOpenApp('audit-console');
+        }
+        window.dispatchEvent(new CustomEvent('ea-open-window', { detail: { type: 'audit-console' } }));
+    };
+    const ASSUMED_ROLE_ACTION_MAP = {
+        'iam-admin': ['action:manage_roles', 'action:manage_users', 'action:invite_users'],
+        'pdp-admin': ['action:manage_system_settings', 'action:manage_pdp', 'action:edit_workflow_model'],
+        'audit-admin': ['action:view_audit_logs'],
+        'mcp-admin': ['action:manage_mcp_servers'],
+        'mcp-pdp-editor': ['action:manage_mcp_servers'],
+        'knowledge-admin': ['action:manage_knowledge', 'action:manage_rag_folders'],
+        'knowledge-pdp-editor': ['action:manage_knowledge', 'action:manage_rag_folders'],
+        'root-breakglass': ['action:manage_roles', 'action:manage_users', 'action:invite_users', 'action:manage_system_settings', 'action:manage_pdp', 'action:manage_mcp_servers', 'action:manage_knowledge', 'action:edit_workflow_model']
+    };
+
     const hasAction = (action) => {
         const allowed = user?.allowed_actions || [];
-        return allowed.includes('*') || allowed.includes(action);
+        if (allowed.includes('*') || allowed.includes(action)) return true;
+        const roleActions = user?.assumed_role ? (ASSUMED_ROLE_ACTION_MAP[user.assumed_role] || []) : [];
+        return roleActions.includes(action);
     };
 
     const hasWidget = (widget) => {
@@ -30,7 +51,7 @@ const SystemSettings = ({ user }) => {
         return allowed.includes('*') || allowed.includes(widget);
     };
 
-    const canManageSettings = hasAction('action:manage_system_settings');
+    const canManageSettings = hasAction('action:manage_system_settings') || ['pdp-admin', 'root-breakglass'].includes(user?.assumed_role);
     const canSelectModel = canManageSettings || hasAction('action:edit_workflow_model') || hasWidget('app:gemini');
 
     // 初期タブ: 全ユーザー共通で 'General' を初期選択
@@ -127,8 +148,8 @@ const SystemSettings = ({ user }) => {
         setModelsRefreshStatus('');
         try {
             const [gemHttp, claudeHttp] = await Promise.all([
-                fetch('/api/gemini/models'),
-                fetch('/api/claude/models')
+                privilegedFetch('/api/gemini/models'),
+                privilegedFetch('/api/claude/models')
             ]);
             const gemRes = await gemHttp.json().catch(() => ({}));
             const claudeRes = await claudeHttp.json().catch(() => ({}));
@@ -152,6 +173,8 @@ const SystemSettings = ({ user }) => {
 
             if (!gemHttp.ok) {
                 setModelsRefreshStatus(`⚠️ Gemini モデル取得エラー (HTTP ${gemHttp.status})`);
+            } else if (gemRes.fallbackUsed || gemRes.warning) {
+                setModelsRefreshStatus(`⚠️ ${gemRes.errorDetail || 'Gemini API キーが無効のためフォールバック一覧を表示しています'} (Gemini: ${geminiCount}件 / Claude: ${cList.length}件)`);
             } else {
                 setModelsRefreshStatus(`✅ モデル一覧を更新しました (Gemini: ${geminiCount}件 / Claude: ${cList.length}件)`);
             }
@@ -166,13 +189,13 @@ const SystemSettings = ({ user }) => {
     useEffect(() => {
         
         // Fetch Chat Presets
-        fetch('/api/chat/presets')
+        privilegedFetch('/api/chat/presets')
             .then(res => res.json())
             .then(data => setChatPresets(data))
             .catch(err => console.error("Failed to fetch presets", err));
 
         // Fetch FAQ (Admins get all FAQs, general users get popular FAQs)
-        fetch(canManageSettings ? '/api/rag/popular-queries/all' : '/api/rag/popular-queries')
+        privilegedFetch(canManageSettings ? '/api/rag/popular-queries/all' : '/api/rag/popular-queries')
             .then(res => res.json())
             .then(data => setRagFaqs(Array.isArray(data) ? data : []))
             .catch(err => console.error("Failed to fetch FAQs", err));
@@ -183,7 +206,7 @@ const SystemSettings = ({ user }) => {
         }
 
         // Fetch current config
-        fetch('/api/config')
+        privilegedFetch('/api/config')
             .then(res => res.json())
             .then(data => {
                 if (data.aiProvider) {
@@ -332,13 +355,13 @@ const SystemSettings = ({ user }) => {
                 }
             })
             .catch(err => console.error("Failed to fetch config", err));
-    }, []);
+    }, [user?.assumed_role, user?.role_session_id]);
 
     const handleSaveRbacPolicies = async (updatedPolicies) => {
         const prevPolicies = rbacPolicies;
         setRbacPolicies(updatedPolicies);
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ rbacPolicies: updatedPolicies })
@@ -359,7 +382,7 @@ const SystemSettings = ({ user }) => {
         const prevPolicy = companyWorkPolicy;
         setCompanyWorkPolicy(newPolicy);
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ companyWorkPolicy: newPolicy })
@@ -379,7 +402,7 @@ const SystemSettings = ({ user }) => {
 
     const handleSaveAntigravityAgentSettings = async (updatedConfig) => {
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(updatedConfig)
@@ -408,11 +431,17 @@ const SystemSettings = ({ user }) => {
             const allowedActions = user?.allowed_actions || [];
             const hasAction = (actionId) => allowedActions.includes('*') || allowedActions.includes(actionId);
 
-            const isManager = hasAction('action:edit_workflow_model') || hasAction('action:manage_system_settings');
+            const hasAssumedControl = ['iam-admin', 'pdp-admin', 'root-breakglass'].includes(user?.assumed_role);
+            const isManager = hasAssumedControl || hasAction('action:edit_workflow_model') || hasAction('action:manage_system_settings');
             const canSeeBase = isManager || hasWidget('workflow:deepresearch_html') || hasWidget('workflow:deepresearch_infographic') || hasWidget('workflow:deepresearch_full');
             const canSeeHtml = isManager || hasWidget('workflow:deepresearch_html') || hasWidget('workflow:deepresearch_full');
             const canSeeInfo = isManager || hasWidget('workflow:deepresearch_infographic') || hasWidget('workflow:deepresearch_full');
-            const hasSysSettings = isManager || hasAction('action:manage_system_settings');
+            const hasSysSettings = hasAssumedControl || isManager || hasAction('action:manage_system_settings');
+
+            if (!hasSysSettings && (geminiApiKey || claudeApiKey || googleClientSecret || mcpClientSecret)) {
+                alert('API キー等の保存には iam-admin または pdp-admin への Change Role が必要です。');
+                return;
+            }
 
             const payload = {};
             
@@ -447,7 +476,7 @@ const SystemSettings = ({ user }) => {
                 payload.nanoBananaPrompt = nanoBananaPrompt;
             }
 
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
@@ -477,7 +506,7 @@ const SystemSettings = ({ user }) => {
         const prev = currentModel;
         setCurrentModel(modelName);
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ geminiModel: modelName })
@@ -493,7 +522,7 @@ const SystemSettings = ({ user }) => {
         const prev = currentClaudeModel;
         setCurrentClaudeModel(modelName);
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ claudeModel: modelName })
@@ -509,7 +538,7 @@ const SystemSettings = ({ user }) => {
         const prev = aiProvider;
         setAiProvider(provider);
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ aiProvider: provider })
@@ -525,7 +554,7 @@ const SystemSettings = ({ user }) => {
         const prev = currentNanoBananaModel;
         setCurrentNanoBananaModel(modelName);
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ nanoBananaModel: modelName })
@@ -541,7 +570,7 @@ const SystemSettings = ({ user }) => {
         const prev = currentResearchModel;
         setCurrentResearchModel(modelName);
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ geminiResearchModel: modelName })
@@ -557,7 +586,7 @@ const SystemSettings = ({ user }) => {
         const prev = currentHtmlSvgModel;
         setCurrentHtmlSvgModel(modelName);
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ geminiHtmlSvgModel: modelName })
@@ -577,7 +606,7 @@ const SystemSettings = ({ user }) => {
             const payload = isClaude 
                 ? { claudeMcpChatModel: modelName, geminiMcpChatModel: modelName }
                 : { geminiMcpChatModel: modelName };
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
@@ -591,7 +620,7 @@ const SystemSettings = ({ user }) => {
 
     const handleSaveDriveRoot = async () => {
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ googleDriveRootId: driveRootId })
@@ -612,7 +641,7 @@ const SystemSettings = ({ user }) => {
 
     const saveRagFoldersToApi = async (folders) => {
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ googleDriveRagFolders: folders })
@@ -663,7 +692,7 @@ const SystemSettings = ({ user }) => {
 
     const handleSaveResearchFolder = async () => {
         try {
-            await fetch('/api/config', {
+            await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ geminiResearchFolderId: researchFolderId })
@@ -681,7 +710,7 @@ const SystemSettings = ({ user }) => {
         setRagSyncErrors([]);
         try {
             // Trigger sync
-            const res = await fetch('/api/rag/sync', {
+            const res = await privilegedFetch('/api/rag/sync', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ target })
@@ -698,7 +727,7 @@ const SystemSettings = ({ user }) => {
             // Start polling
             const pollInterval = setInterval(async () => {
                 try {
-                    const statusRes = await fetch('/api/rag/status');
+                    const statusRes = await privilegedFetch('/api/rag/status');
                     const statusData = await statusRes.json();
 
                     if (statusData.state === 'completed') {
@@ -744,7 +773,7 @@ const SystemSettings = ({ user }) => {
 
     const handleSaveGeminiKey = async () => {
         try {
-            await fetch('/api/config', {
+            await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ geminiApiKey })
@@ -760,7 +789,7 @@ const SystemSettings = ({ user }) => {
 
     const handleSaveNanoBananaPrompt = async () => {
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ nanoBananaPrompt })
@@ -771,7 +800,7 @@ const SystemSettings = ({ user }) => {
 
     const handleSaveDeepResearchPrompt = async () => {
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ deepResearchPrompt })
@@ -782,7 +811,7 @@ const SystemSettings = ({ user }) => {
 
     const handleSaveHtmlSvgPrompt = async () => {
         try {
-            const res = await fetch('/api/config', {
+            const res = await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ htmlSvgPrompt })
@@ -797,7 +826,7 @@ const SystemSettings = ({ user }) => {
             if (mcpClientSecret) {
                 payload.mcpClientSecret = mcpClientSecret;
             }
-            await fetch('/api/config', {
+            await privilegedFetch('/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
@@ -812,7 +841,19 @@ const SystemSettings = ({ user }) => {
         }
     };
 
-    const isSystemAdmin = canManageSettings || hasAction('action:manage_roles') || hasAction('action:manage_users');
+    const assumedRole = user?.assumed_role || null;
+    const isTenantAdmin =
+        canManageSettings ||
+        hasAction('action:manage_roles') ||
+        hasAction('action:manage_users') ||
+        ['iam-admin', 'pdp-admin', 'root-breakglass'].includes(assumedRole);
+    const isWorkspaceAdmin =
+        canManageSettings ||
+        hasAction('action:manage_mcp_servers') ||
+        hasAction('action:manage_knowledge') ||
+        hasAction('action:manage_pdp') ||
+        ['mcp-admin', 'mcp-pdp-editor', 'knowledge-admin', 'knowledge-pdp-editor', 'pdp-admin', 'root-breakglass'].includes(assumedRole);
+    const isSystemAdmin = isTenantAdmin || isWorkspaceAdmin;
 
     const personalItems = [
         {
@@ -829,46 +870,61 @@ const SystemSettings = ({ user }) => {
         }
     ];
 
-    const adminItems = isSystemAdmin ? [
+    const tenantAdminItems = isTenantAdmin ? [
         {
-            id: 'AI Hub',
-            section: 'admin',
-            icon: '🤖',
-            label: 'AI プロバイダー & モデル割当'
+            id: 'Tenant Governance',
+            section: 'tenant',
+            icon: '🏢',
+            label: '運用モード・JIT・パスキー統制'
         },
-        {
-            id: 'Widget Store',
-            section: 'admin',
-            icon: '🧩',
-            label: 'ウィジェット管理 & ストア'
-        },
-        {
-            id: 'MCP Gateway',
-            section: 'admin',
-            icon: '🔌',
-            label: 'MCP サーバー & Gateway 管理'
-        },
-        ...(hasAction('action:manage_roles') || canManageSettings ? [{
-            id: 'ZTA PDP',
-            section: 'admin',
-            icon: '🛡️',
-            label: 'ZTA ロール & 権限ビルダー'
-        }] : []),
         {
             id: 'Organization',
-            section: 'admin',
+            section: 'tenant',
             icon: '👥',
             label: '組織 (ユーザー & Pod 管理)'
         },
-        ...(canManageSettings ? [{
-            id: 'Core & Audit',
-            section: 'admin',
+        {
+            id: 'AI Hub',
+            section: 'tenant',
+            icon: '🤖',
+            label: 'AI プロバイダー & モデル割当'
+        },
+        ...(canManageSettings || ['iam-admin', 'pdp-admin', 'root-breakglass'].includes(assumedRole) ? [{
+            id: 'Core System',
+            section: 'tenant',
             icon: '⚙️',
-            label: 'コアシステム & ZTA 監査'
+            label: 'コアシステム認証・ポリシー'
         }] : [])
     ] : [];
 
-    const sidebarItems = [...personalItems, ...adminItems];
+    const workspaceAdminItems = isWorkspaceAdmin ? [
+        {
+            id: 'Workspace PDP',
+            section: 'workspace',
+            icon: '🗂️',
+            label: 'ワークスペース PDP & JIT 申請'
+        },
+        {
+            id: 'MCP Gateway',
+            section: 'workspace',
+            icon: '🔌',
+            label: 'MCP サーバー & Gateway 管理'
+        },
+        {
+            id: 'Widget Store',
+            section: 'workspace',
+            icon: '🧩',
+            label: 'ウィジェット管理 & ストア'
+        },
+        ...(hasAction('action:manage_pdp') || hasAction('action:view_audit_logs') || canManageSettings || ['mcp-pdp-editor', 'knowledge-pdp-editor'].includes(assumedRole) ? [{
+            id: 'ZTA PDP',
+            section: 'workspace',
+            icon: '🛡️',
+            label: 'ZTA ロール & 権限ビルダー'
+        }] : [])
+    ] : [];
+
+    const sidebarItems = [...personalItems, ...tenantAdminItems, ...workspaceAdminItems];
 
     useEffect(() => {
         if (sidebarItems.length > 0 && !sidebarItems.find(item => item.id === activeTab)) {
@@ -926,13 +982,13 @@ const SystemSettings = ({ user }) => {
                     </button>
                 ))}
 
-                {/* System Admin Console Section */}
-                {adminItems.length > 0 && (
+                {/* Tenant Management Section (Workspace-independent) */}
+                {tenantAdminItems.length > 0 && (
                     <>
                         <div className="px-2.5 pt-4 pb-1 text-[10px] font-bold uppercase tracking-wider text-indigo-600">
-                            🛠️ システム管理コンソール
+                            🏢 テナント管理 (WS 非依存)
                         </div>
-                        {adminItems.map((item) => (
+                        {tenantAdminItems.map((item) => (
                             <button
                                 key={item.id}
                                 onClick={() => setActiveTab(item.id)}
@@ -948,6 +1004,41 @@ const SystemSettings = ({ user }) => {
                         ))}
                     </>
                 )}
+
+                {/* Workspace Settings Section (Workspace-dependent) */}
+                {workspaceAdminItems.length > 0 && (
+                    <>
+                        <div className="px-2.5 pt-4 pb-1 text-[10px] font-bold uppercase tracking-wider text-sky-700">
+                            🗂️ ワークスペース設定 (WS 依存)
+                        </div>
+                        {workspaceAdminItems.map((item) => (
+                            <button
+                                key={item.id}
+                                onClick={() => setActiveTab(item.id)}
+                                className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-left transition-colors flex-shrink-0 cursor-pointer ${
+                                    activeTab === item.id
+                                        ? 'bg-sky-600 text-white shadow-xs'
+                                        : 'hover:bg-black/5 text-gray-800'
+                                }`}
+                            >
+                                <span className="text-base leading-none">{item.icon}</span>
+                                <span className="font-semibold text-xs truncate">{item.label}</span>
+                            </button>
+                        ))}
+                    </>
+                )}
+
+                {/* Standalone Audit Console Launcher */}
+                <div className="mt-auto pt-4 border-t border-gray-300/60">
+                    <button
+                        type="button"
+                        onClick={handleOpenAuditConsole}
+                        className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-slate-900 hover:bg-black text-white text-xs font-bold shadow-xs transition cursor-pointer"
+                    >
+                        <span>🛡️</span>
+                        <span>専用監査コンソールを開く</span>
+                    </button>
+                </div>
             </div>
 
             {/* Content Area */}
@@ -962,7 +1053,7 @@ const SystemSettings = ({ user }) => {
                 {/* Personal Tabs */}
                 {activeTab === 'General' && (
                     <div className="space-y-6">
-                        <GeneralTab />
+                        <GeneralTab user={user} />
                         {!isSystemAdmin && (
                             <UsersTab user={user} rbacPolicies={rbacPolicies} hasAction={hasAction} />
                         )}
@@ -991,8 +1082,8 @@ const SystemSettings = ({ user }) => {
                     </div>
                 )}
 
-                {/* Category 1: AI Hub (Unified API Keys + Per-Widget Model Routing Matrix) */}
-                {activeTab === 'AI Hub' && isSystemAdmin && (
+                {/* Category 1: AI Hub (Tenant-level only — m-10) */}
+                {activeTab === 'AI Hub' && isTenantAdmin && (
                     <AiHubTab
                         geminiApiKey={geminiApiKey}
                         setGeminiApiKey={setGeminiApiKey}
@@ -1033,8 +1124,8 @@ const SystemSettings = ({ user }) => {
                     />
                 )}
 
-                {/* Category 2: Widget Store & Encapsulated Widget Configs */}
-                {activeTab === 'Widget Store' && isSystemAdmin && (
+                {/* Category 2: Widget Store & Encapsulated Widget Configs (Workspace-level — m-10) */}
+                {activeTab === 'Widget Store' && isWorkspaceAdmin && (
                     <WidgetStoreTab
                         user={user}
                         canManageSettings={canManageSettings}
@@ -1094,8 +1185,8 @@ const SystemSettings = ({ user }) => {
                     />
                 )}
 
-                {/* Category 2.5: Independent MCP Server & ZTA Gateway Management */}
-                {activeTab === 'MCP Gateway' && isSystemAdmin && (
+                {/* Category 2.5: Independent MCP Server & ZTA Gateway Management (Workspace-level — m-10) */}
+                {activeTab === 'MCP Gateway' && isWorkspaceAdmin && (
                     <McpConnectionsTab
                         mcpQuickPrompts={mcpQuickPrompts}
                         setMcpQuickPrompts={setMcpQuickPrompts}
@@ -1116,9 +1207,10 @@ const SystemSettings = ({ user }) => {
                     />
                 )}
 
-                {/* Category 3: ZTA PDP 2-Tier Policy Matrix */}
-                {activeTab === 'ZTA PDP' && isSystemAdmin && (
+                {/* Category 3: ZTA PDP 2-Tier Policy Matrix (m-10) */}
+                {activeTab === 'ZTA PDP' && (hasAction('action:manage_pdp') || hasAction('action:view_audit_logs') || canManageSettings || ['mcp-pdp-editor', 'knowledge-pdp-editor'].includes(assumedRole)) && (
                     <ZtaPolicyMatrixTab
+                        user={user}
                         installedWidgets={installedWidgets}
                         ragFolders={ragFolders}
                         onPoliciesUpdated={(updatedRbac) => setRbacPolicies(updatedRbac)}
@@ -1126,8 +1218,8 @@ const SystemSettings = ({ user }) => {
                     />
                 )}
 
-                {/* Category 4: Organization (Users & Pods) */}
-                {activeTab === 'Organization' && isSystemAdmin && (
+                {/* Category 4: Organization (Users & Pods — Tenant-level only — m-10) */}
+                {activeTab === 'Organization' && isTenantAdmin && (
                     <div className="space-y-5">
                         <div className="inline-flex rounded-xl bg-gray-200/80 p-1 gap-1">
                             <button
@@ -1158,28 +1250,46 @@ const SystemSettings = ({ user }) => {
                     </div>
                 )}
 
-                {/* Category 5: Core System & ZTA Security Audit Logs */}
-                {activeTab === 'Core & Audit' && canManageSettings && (
+                {/* Tenant Governance Tab (Workspace-independent) */}
+                {activeTab === 'Tenant Governance' && isTenantAdmin && (
+                    <TenantGovernanceTab user={user} />
+                )}
+
+                {/* Workspace PDP Tab (Workspace-dependent) */}
+                {activeTab === 'Workspace PDP' && isWorkspaceAdmin && (
+                    <WorkspacePdpTab user={user} />
+                )}
+
+                {/* Category 5: Core System Settings (Audit Logs decoupled into standalone AuditConsole window) */}
+                {activeTab === 'Core System' && (canManageSettings || ['iam-admin', 'pdp-admin', 'root-breakglass'].includes(assumedRole)) && (
                     <div className="space-y-5">
-                        <div className="inline-flex flex-wrap rounded-xl bg-gray-200/80 p-1 gap-1">
-                            {[
-                                { id: 'oauth', label: '🔐 Google OAuth & セッション保護' },
-                                { id: 'audit', label: '🛡️ ZTA セキュリティ監査ログ' },
-                                { id: 'policy', label: '📜 全社 AI ワークポリシー' },
-                                { id: 'skills', label: '🧩 外部カスタムスキル登録' },
-                                { id: 'legacy-roles', label: '⚙️ レガシー RBAC 詳細' }
-                            ].map(t => (
-                                <button
-                                    key={t.id}
-                                    type="button"
-                                    onClick={() => setCoreAdminSubTab(t.id)}
-                                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition ${
-                                        coreAdminSubTab === t.id ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-600 hover:text-gray-900'
-                                    }`}
-                                >
-                                    {t.label}
-                                </button>
-                            ))}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="inline-flex flex-wrap rounded-xl bg-gray-200/80 p-1 gap-1">
+                                {[
+                                    { id: 'oauth', label: '🔐 Google OAuth & セッション保護' },
+                                    { id: 'policy', label: '📜 全社 AI ワークポリシー' },
+                                    { id: 'skills', label: '🧩 外部カスタムスキル登録' },
+                                    { id: 'legacy-roles', label: '⚙️ レガシー RBAC 詳細' }
+                                ].map(t => (
+                                    <button
+                                        key={t.id}
+                                        type="button"
+                                        onClick={() => setCoreAdminSubTab(t.id)}
+                                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition ${
+                                            coreAdminSubTab === t.id ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-600 hover:text-gray-900'
+                                        }`}
+                                    >
+                                        {t.label}
+                                    </button>
+                                ))}
+                            </div>
+                            <button
+                                type="button"
+                                onClick={handleOpenAuditConsole}
+                                className="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-black text-white text-xs font-bold cursor-pointer"
+                            >
+                                🛡️ 独立監査コンソールへ移動 ↗
+                            </button>
                         </div>
 
                         {coreAdminSubTab === 'oauth' && (
@@ -1239,8 +1349,6 @@ const SystemSettings = ({ user }) => {
                             </div>
                         )}
 
-                        {coreAdminSubTab === 'audit' && <SecurityLogsTab />}
-
                         {coreAdminSubTab === 'policy' && (
                             <WorkPolicyTab
                                 initialPolicy={companyWorkPolicy}
@@ -1252,6 +1360,7 @@ const SystemSettings = ({ user }) => {
 
                         {coreAdminSubTab === 'legacy-roles' && (
                             <ZtaPolicyMatrixTab
+                                user={user}
                                 installedWidgets={installedWidgets}
                                 ragFolders={ragFolders}
                                 onPoliciesUpdated={(updatedRbac) => setRbacPolicies(updatedRbac)}

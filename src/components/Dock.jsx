@@ -29,6 +29,14 @@ const Dock = ({ onAppClick, windows = [], user, config, customSkills = [] }) => 
             )
         },
         {
+            id: 'audit-console', name: 'ZTA 監査コンソール', icon: (
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" style={{ width: '28px', height: '28px', color: '#4338ca' }}>
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                    <path d="m9 12 2 2 4-4" />
+                </svg>
+            )
+        },
+        {
             id: 'calculator', name: '計算機', icon: (
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" style={{ width: '28px', height: '28px', color: '#ea580c' }}>
                     <rect x="4" y="2" width="16" height="20" rx="2" ry="2" />
@@ -198,7 +206,7 @@ const Dock = ({ onAppClick, windows = [], user, config, customSkills = [] }) => 
     const allApps = [...apps, ...dynamicApps, ...pluginApps];
 
     const visibleApps = allApps.filter(app => {
-        if (app.id === 'settings') return true; // Settings is universally available
+        if (app.id === 'settings' || app.id === 'audit-console') return true; // Settings & independent ZTA Audit Console are core navigation items
         if (app.isCustom) return true;
         if (app.isPlugin) {
             if (widgetLevels[app.id] === 'none') return false;

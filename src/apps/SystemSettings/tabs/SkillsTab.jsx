@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const SkillsTab = () => {
     const [skillManifestUrl, setSkillManifestUrl] = useState('');
@@ -23,7 +24,7 @@ const SkillsTab = () => {
 
     const fetchInstalledSkills = async () => {
         try {
-            const res = await fetch('/api/skills');
+            const res = await privilegedFetch('/api/skills');
             if (res.ok) setInstalledSkills(await res.json());
         } catch (e) { console.error("Failed to fetch installed skills", e); }
     };
@@ -36,7 +37,7 @@ const SkillsTab = () => {
         if (!skillManifestUrl) return;
         try {
             setIsGeneratingIcons(true);
-            const res = await fetch(`/api/skills/manifest?url=${encodeURIComponent(skillManifestUrl)}`);
+            const res = await privilegedFetch(`/api/skills/manifest?url=${encodeURIComponent(skillManifestUrl)}`);
             if (!res.ok) throw new Error('Failed to load manifest JSON');
             
             const contentType = res.headers.get('content-type');
@@ -69,7 +70,7 @@ const SkillsTab = () => {
     const generateIconsForNewSkill = async (name, desc, promptText) => {
         setIsGeneratingIcons(true);
         try {
-            const iconRes = await fetch('/api/skills/generate-icons', {
+            const iconRes = await privilegedFetch('/api/skills/generate-icons', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ name, description: desc, prompt: promptText })
@@ -104,7 +105,7 @@ const SkillsTab = () => {
                 icon_url: skillIcons[selectedIconIndex]
             };
 
-            const res = await fetch('/api/skills', {
+            const res = await privilegedFetch('/api/skills', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
@@ -138,7 +139,7 @@ const SkillsTab = () => {
     const handleUninstallSkill = async (id) => {
         if (!confirm('Are you sure you want to uninstall this skill?')) return;
         try {
-            const res = await fetch(`/api/skills?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+            const res = await privilegedFetch(`/api/skills?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
             if (res.ok) {
                 fetchInstalledSkills();
                 window.dispatchEvent(new Event('skills-updated'));
@@ -170,7 +171,7 @@ const SkillsTab = () => {
     const handleGenerateEditIcons = async (skill) => {
         setIsGeneratingEditIcons(true);
         try {
-            const res = await fetch('/api/skills/generate-icons', {
+            const res = await privilegedFetch('/api/skills/generate-icons', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ 
@@ -195,7 +196,7 @@ const SkillsTab = () => {
         if (selectedEditingIconIdx === null) return;
         setIsSavingEditIcon(true);
         try {
-            const res = await fetch(`/api/skills/icon?id=${encodeURIComponent(skillId)}`, {
+            const res = await privilegedFetch(`/api/skills/icon?id=${encodeURIComponent(skillId)}`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ icon_url: editingSkillIcons[selectedEditingIconIdx] })

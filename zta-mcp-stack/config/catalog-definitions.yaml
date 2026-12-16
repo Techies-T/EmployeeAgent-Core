@@ -267,3 +267,48 @@ catalogs:
             - { label: "代表的な添付書類", key: "typical_attachment" }
             - { label: "改革優先度", key: "priority", highlight: true }
 
+  # ============================================================================
+  # 3. 補助データマート & 組織 RSI (ea_datamart) — NPB 2027 編成・為替・競合分析
+  # ============================================================================
+  - id: "ea_datamart_organizational_rsi"
+    name: "補助データマート & 組織 RSI (ea_datamart)"
+    description: "AIが動的に取得・人間承認した外部データ（USD/JPY為替、MLB/MiLB公式オープンデータWHIP/OPS、NPB 2026→2027オフ編成・移籍）および組織知見（勝利数換算係数・前提条件）。基幹DB (testdb) と直接SQL JOIN可能。"
+    target_mcp: "mariadb"
+    target_tool: "read_query"
+    required_roles: ["analyst", "admin"]
+
+    schema:
+      tables:
+        - name: "ea_datamart.external_datasets"
+          description: "補助データセットカタログ（fx_usd_jpy, mlb_player_stats, npb_offseason_moves 等）"
+          primary_key: "dataset_key"
+          columns: "dataset_key (VARCHAR), display_name (VARCHAR), domain (VARCHAR), description (TEXT), refresh_cron (VARCHAR), last_synced_at (DATETIME)"
+
+        - name: "ea_datamart.external_records"
+          description: "外部取得・手動補強レコード（原則 status='approved' のみを公式分析に使用）"
+          primary_key: "id"
+          columns: "id (BIGINT), dataset_key (VARCHAR), entity_key (VARCHAR), team_or_org (VARCHAR), effective_season (VARCHAR), payload_json (LONGTEXT JSON), source_url (VARCHAR), fetched_at (DATETIME), status (ENUM: draft/approved/rejected/superseded), approved_by (VARCHAR)"
+
+        - name: "ea_datamart.corporate_insights"
+          description: "組織知見・換算モデル・前提条件（status='verified' を適用）"
+          primary_key: "id"
+          columns: "id (BIGINT), domain (VARCHAR), insight_key (VARCHAR), title (VARCHAR), rule_type (ENUM), parameters_json (LONGTEXT JSON), preconditions_json (LONGTEXT JSON), owner_department (VARCHAR), status (ENUM: draft/verified/superseded/rejected)"
+
+      query_rules:
+        - "ea_datamart.external_records を分析に使う際は原則 status = 'approved' でフィルタしてください。"
+        - "基幹DB (testdb.team_standings, testdb.teams) と ea_datamart.external_records を team_id / team_or_org で JOIN し、2026実績＋オフ編成の横断比較が可能です。"
+
+      recommended_queries:
+        - title: "承認済み NPB 2027 オフ移籍・補強データと 2026 球団順位の横断 JOIN"
+          sql: |
+            SELECT t.team_id, t.team_name, s.wins AS wins_2026,
+                   r.entity_key, r.status, r.payload_json, r.source_url, r.fetched_at
+            FROM testdb.teams t
+            LEFT JOIN testdb.team_standings s ON t.team_id = s.team_id AND s.year = 2026
+            LEFT JOIN ea_datamart.external_records r
+              ON r.dataset_key = 'npb_offseason_moves'
+             AND r.team_or_org = t.team_id
+             AND r.status = 'approved'
+            ORDER BY s.wins DESC;
+
+

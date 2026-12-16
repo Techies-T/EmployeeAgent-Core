@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const AI_WIDGET_DEFINITIONS = [
     {
@@ -93,7 +94,32 @@ const AiHubTab = ({
         'deep-research': (currentResearchModel || '').startsWith('claude-') ? 'claude' : (aiProvider || 'gemini'),
         'live-concierge': 'gemini'
     });
+
+    // R-U10 / R2-U5: /api/config の chatAiProvider / mcpAiProvider 等を取得して routingMap を正確に初期化
+    useEffect(() => {
+        setRoutingMap({
+            gemini: aiProvider || 'gemini',
+            'mcp-chat': (currentMcpChatModel || '').startsWith('claude-') ? 'claude' : (aiProvider || 'gemini'),
+            'knowledge-base': aiProvider || 'gemini',
+            'deep-research': (currentResearchModel || '').startsWith('claude-') ? 'claude' : (aiProvider || 'gemini'),
+            'live-concierge': 'gemini'
+        });
+        privilegedFetch('/api/config')
+            .then((r) => (r.ok ? r.json() : null))
+            .then((cfg) => {
+                if (!cfg) return;
+                setRoutingMap((prev) => ({
+                    ...prev,
+                    gemini: cfg.chatAiProvider || cfg.aiProvider || prev.gemini,
+                    'mcp-chat': cfg.mcpAiProvider || prev['mcp-chat'],
+                    'knowledge-base': cfg.ragAiProvider || cfg.aiProvider || prev['knowledge-base'],
+                    'deep-research': cfg.researchAiProvider || prev['deep-research']
+                }));
+            })
+            .catch(() => {});
+    }, [aiProvider, currentMcpChatModel, currentResearchModel]);
     const [savingWidgetId, setSavingWidgetId] = useState(null);
+    const [routingError, setRoutingError] = useState(null);
 
     const installedIds = new Set(
         (installedWidgets || []).map(w => typeof w === 'string' ? w : w.id)
@@ -108,13 +134,21 @@ const AiHubTab = ({
 
     const handleWidgetRoutingSave = async (widgetId, provider, modelName) => {
         setSavingWidgetId(widgetId);
+        setRoutingError(null);
+        const prevProvider = routingMap[widgetId];
         try {
             setRoutingMap(prev => ({ ...prev, [widgetId]: provider }));
-            await fetch('/api/core/ai-routing', {
+            const res = await privilegedFetch('/api/core/ai-routing', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ widgetId, provider, model: modelName })
             });
+            if (!res.ok) {
+                const errData = await res.json().catch(() => ({}));
+                setRoutingMap(prev => ({ ...prev, [widgetId]: prevProvider }));
+                setRoutingError(errData.error || errData.message || `AI ルーティング保存に失敗しました (HTTP ${res.status})`);
+                return;
+            }
 
             if (widgetId === 'gemini') {
                 if (provider === 'claude' && modelName && handleClaudeModelChange) {
@@ -128,6 +162,8 @@ const AiHubTab = ({
                 handleResearchModelChange(modelName);
             }
         } catch (err) {
+            setRoutingMap(prev => ({ ...prev, [widgetId]: prevProvider }));
+            setRoutingError(err.message || 'AI ルーティング保存に失敗しました');
             console.error('Failed to save widget AI routing:', err);
         } finally {
             setSavingWidgetId(null);
@@ -244,6 +280,11 @@ const AiHubTab = ({
                     </div>
                 </div>
 
+                {routingError && (
+                    <div className="mb-3 p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
+                        🚫 {routingError}
+                    </div>
+                )}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                     {/* Google Gemini Card */}
                     <div className="p-4 rounded-xl border border-blue-200 bg-blue-50/30 flex flex-col justify-between gap-3">

@@ -2,33 +2,54 @@ import React, { useState, useRef, useEffect } from 'react';
 
 // Generative UI: HTML Live Preview Component
 const HtmlPreviewCodeBlock = ({ code, onSaveToKnowledge, onOpen }) => {
-    const [viewMode, setViewMode] = useState('preview'); // 'preview' or 'code'
+    const [viewMode, setViewMode] = useState('code'); // C-4: デフォルトはコード表示とし、明示クリック時のみ隔離サンドボックスで描画
     const [isExpanded, setIsExpanded] = useState(false);
+    const [iframeHeight, setIframeHeight] = useState(520);
     const iframeRef = useRef(null);
+    const latestHtmlRef = useRef('');
 
-    const updateHeight = () => {
-        try {
-            if (iframeRef.current && iframeRef.current.contentWindow) {
-                const doc = iframeRef.current.contentWindow.document;
-                if (doc && doc.body) {
-                    const scrollH = Math.max(doc.body.scrollHeight, doc.documentElement.scrollHeight, 500);
-                    iframeRef.current.style.height = `${Math.min(scrollH + 30, 1200)}px`;
+    const postHtmlToSandbox = React.useCallback(() => {
+        if (iframeRef.current?.contentWindow && latestHtmlRef.current) {
+            iframeRef.current.contentWindow.postMessage(
+                { type: 'EA_SANDBOX_RENDER', html: latestHtmlRef.current },
+                '*'
+            );
+        }
+    }, []);
+
+    // m-9 & R-1b: 専用エンドポイント /sandbox-preview-frame (sandbox="allow-scripts") からの READY / 高さ通知のみを event.source 一致で受理
+    useEffect(() => {
+        if (viewMode !== 'preview') return undefined;
+        const handleResizeMsg = (event) => {
+            if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return;
+            if (event.data && event.data.type === 'EA_SANDBOX_READY') {
+                postHtmlToSandbox();
+                return;
+            }
+            if (event.data && event.data.type === 'EA_GENUI_RESIZE') {
+                const rawH = Number(event.data.height);
+                if (Number.isFinite(rawH) && rawH > 0) {
+                    setIframeHeight(Math.max(360, Math.min(Math.round(rawH) + 24, 1200)));
                 }
             }
-        } catch (_) {}
-    };
+        };
+        window.addEventListener('message', handleResizeMsg);
+        return () => window.removeEventListener('message', handleResizeMsg);
+    }, [viewMode, postHtmlToSandbox]);
 
-    useEffect(() => {
-        if (viewMode === 'preview') {
-            const timer = setTimeout(updateHeight, 400);
-            return () => clearTimeout(timer);
-        }
-    }, [viewMode, code, isExpanded]);
-
-    const openInNewTab = () => {
-        const blob = new Blob([code], { type: 'text/html' });
+    // M-a / C-4: blob: text/html の window.open は同一オリジン・サンドボックスなしで実行されるため完全廃止し、
+    // 安全なファイルダウンロード（ローカル保存）へ変更
+    const downloadHtmlSafely = () => {
+        const blob = new Blob([code || ''], { type: 'text/plain;charset=utf-8' });
         const url = URL.createObjectURL(blob);
-        window.open(url, '_blank');
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `genui-widget-${Date.now()}.html`;
+        anchor.rel = 'noopener noreferrer';
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
 
     const openInBrowserWindow = () => {
@@ -41,11 +62,11 @@ const HtmlPreviewCodeBlock = ({ code, onSaveToKnowledge, onOpen }) => {
             }
             onOpen(windowId, 'browser', title, { liveContent: code });
         } else {
-            openInNewTab();
+            downloadHtmlSafely();
         }
     };
 
-    // srcDoc 用に未完結スクリプトの自動補完および DOMContentLoaded / 耐障害フォールバックを注入
+    // R-1b: 専用サンドボックスフレーム (/sandbox-preview-frame) 用に未完結スクリプト補完および再描画・高さ通知ブリッジを注入
     const preparedCode = React.useMemo(() => {
         if (!code) return '';
         let sanitized = code;
@@ -57,6 +78,13 @@ const HtmlPreviewCodeBlock = ({ code, onSaveToKnowledge, onOpen }) => {
 
         const headSafetyScript = `
 <script>
+window.addEventListener('message', function(e) {
+    if (e.source === window.parent && e.data && e.data.type === 'EA_SANDBOX_RENDER' && typeof e.data.html === 'string') {
+        document.open();
+        document.write(e.data.html);
+        document.close();
+    }
+});
 window.onerror = function(msg, url, line, col, error) {
     console.warn("GenUI Widget script error intercepted:", msg);
     // スクリプトエラーでタブ切り替え等が停止した場合に備え、デフォルトで最初のタブコンテンツを表示
@@ -80,6 +108,13 @@ window.onerror = function(msg, url, line, col, error) {
         try {
             window.dispatchEvent(new Event('DOMContentLoaded'));
             window.dispatchEvent(new Event('load'));
+            var h = Math.max(
+                document.body ? document.body.scrollHeight : 0,
+                document.documentElement ? document.documentElement.scrollHeight : 0
+            );
+            if (h > 0 && window.parent && window.parent !== window) {
+                window.parent.postMessage({ type: 'EA_GENUI_RESIZE', height: h }, '*');
+            }
         } catch (_) {}
     }
     if (document.readyState === 'complete' || document.readyState === 'interactive') {
@@ -100,6 +135,13 @@ window.onerror = function(msg, url, line, col, error) {
         }
         return headSafetyScript + sanitized;
     }, [code]);
+
+    useEffect(() => {
+        latestHtmlRef.current = preparedCode || '';
+        if (viewMode === 'preview' && preparedCode) {
+            postHtmlToSandbox();
+        }
+    }, [preparedCode, viewMode, postHtmlToSandbox]);
 
     return (
         <div className={`my-4 border border-gray-200 dark:border-gray-800 rounded-xl overflow-hidden shadow-sm bg-white dark:bg-[#1a1a1a] not-prose transition-all ${isExpanded ? 'ring-2 ring-indigo-400' : ''}`}>
@@ -161,11 +203,11 @@ window.onerror = function(msg, url, line, col, error) {
                     )}
                     <button
                         type="button"
-                        onClick={openInNewTab}
+                        onClick={downloadHtmlSafely}
                         className="px-2 py-1 rounded-md text-gray-600 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-white dark:hover:bg-gray-800 text-xs font-medium transition-colors border border-transparent hover:border-gray-200 dark:hover:border-gray-700"
-                        title="別タブで全画面表示"
+                        title="HTMLファイルとして安全にダウンロード（同一オリジン実行防止）"
                     >
-                        別タブ
+                        HTML保存
                     </button>
                     <div className="flex bg-gray-200 dark:bg-gray-800 p-0.5 rounded-lg text-xs">
                         <button
@@ -189,10 +231,12 @@ window.onerror = function(msg, url, line, col, error) {
                 <div className="w-full bg-slate-900/5 p-2 overflow-auto">
                     <iframe
                         ref={iframeRef}
-                        onLoad={updateHeight}
-                        srcDoc={preparedCode}
-                        className={`w-full rounded-lg border border-gray-200 dark:border-gray-800 bg-white transition-all ${isExpanded ? 'h-[800px]' : 'min-h-[500px] h-[520px]'}`}
-                        sandbox="allow-scripts allow-same-origin allow-popups allow-modals allow-forms allow-downloads"
+                        src="/sandbox-preview-frame"
+                        onLoad={postHtmlToSandbox}
+                        style={!isExpanded ? { height: `${iframeHeight}px` } : undefined}
+                        className={`w-full rounded-lg border border-gray-200 dark:border-gray-800 bg-white transition-all ${isExpanded ? 'h-[800px]' : 'min-h-[500px]'}`}
+                        sandbox="allow-scripts"
+                        referrerPolicy="no-referrer"
                         title="GenUI Preview"
                     />
                 </div>

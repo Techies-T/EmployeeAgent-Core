@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const RolesTab = ({ user, rbacPolicies, onSaveRbacPolicies, ragFolders = [] }) => {
     const [skills, setSkills] = useState([]);
@@ -11,7 +12,7 @@ const RolesTab = ({ user, rbacPolicies, onSaveRbacPolicies, ragFolders = [] }) =
         if (ragFolders && ragFolders.length > 0) {
             setDriveRagFolders(ragFolders);
         } else {
-            fetch('/api/config')
+            privilegedFetch('/api/config')
                 .then(res => res.json())
                 .then(data => {
                     if (data.googleDriveRagFolders && Array.isArray(data.googleDriveRagFolders)) {
@@ -23,21 +24,21 @@ const RolesTab = ({ user, rbacPolicies, onSaveRbacPolicies, ragFolders = [] }) =
     }, [ragFolders]);
 
     useEffect(() => {
-        fetch('/api/skills')
+        privilegedFetch('/api/skills')
             .then(res => res.json())
             .then(data => {
                 if (Array.isArray(data)) setSkills(data);
             })
             .catch(err => console.error("Failed to fetch skills:", err));
 
-        fetch('/api/mcp/servers')
+        privilegedFetch('/api/mcp/servers')
             .then(res => res.json())
             .then(data => {
                 if (Array.isArray(data)) setMcpServers(data);
             })
             .catch(err => console.error("Failed to fetch MCP servers:", err));
 
-        fetch('/api/pods')
+        privilegedFetch('/api/pods')
             .then(res => res.json())
             .then(data => {
                 if (data.pods) setPods(data.pods);

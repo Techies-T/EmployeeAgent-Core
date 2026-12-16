@@ -1,0 +1,21 @@
+# PostgreSQL 16 ZTA セキュリティ検証用テストコンテナ構成
+# 起動: docker compose -f docker-compose.test.yml up -d
+# 終了: docker compose -f docker-compose.test.yml down -v
+
+services:
+  postgres-test:
+    image: postgres:16-alpine
+    container_name: ea-core-postgres-test
+    environment:
+      POSTGRES_DB: ea_core_test
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres_test_admin_pw
+    ports:
+      - "55432:5432"
+    volumes:
+      - ./server/migrations/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ea_core_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 20

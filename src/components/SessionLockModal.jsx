@@ -39,17 +39,38 @@ export async function isPlatformPasskeySupported() {
     return true;
 }
 
-export async function registerPasskeyClient(deviceName = '') {
-    const rawFetch = window.__eaOriginalFetch || window.fetch;
-    const optRes = await rawFetch('/api/auth/passkey/register/options', {
+function detectOsInfo() {
+    if (typeof navigator === 'undefined') return 'unknown';
+    const ua = navigator.userAgent || '';
+    if (/Mac OS X|Macintosh/i.test(ua)) return 'macOS';
+    if (/Windows/i.test(ua)) return 'Windows';
+    if (/iPhone|iPad/i.test(ua)) return 'iOS/iPadOS';
+    if (/Android/i.test(ua)) return 'Android';
+    if (/Linux/i.test(ua)) return 'Linux';
+    return navigator.platform || 'unknown';
+}
+
+/**
+ * 第7章準拠 WebAuthn パスキー登録クライアント
+ * - publicKeySpki 等の平文公開鍵送信は完全廃止し、attestationObject のみをサーバー側で COSE 検証する
+ * - 2件目以降の追加登録は reauthProof (intent=passkey_register) を必須とし、リカバリ時は enrollSessionId を渡す
+ */
+export async function registerPasskeyClient(deviceName = '', extraOpts = {}) {
+    const optRes = await window.fetch('/api/auth/passkey/register/options', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+            require_device_bound: Boolean(extraOpts.requireDeviceBound)
+        })
     });
+    const optPayload = await optRes.json().catch(() => ({}));
     if (!optRes.ok) {
-        const err = await optRes.json().catch(() => ({}));
-        throw new Error(err.error || 'パスキー登録オプションの取得に失敗しました。');
+        throw new Error(optPayload.message || optPayload.error || 'パスキー登録オプションの取得に失敗しました。');
     }
-    const rawOptions = await optRes.json();
+
+    const challengeId = optPayload.challenge_id || optPayload.challengeId;
+    const rawOptions = optPayload.options || optPayload;
 
     let publicKeyOptions;
     if (typeof PublicKeyCredential.parseCreationOptionsFromJSON === 'function') {
@@ -62,7 +83,7 @@ export async function registerPasskeyClient(deviceName = '') {
                 ...rawOptions.user,
                 id: base64UrlToUint8Array(rawOptions.user.id)
             },
-            excludeCredentials: (rawOptions.excludeCredentials || []).map(cred => ({
+            excludeCredentials: (rawOptions.excludeCredentials || []).map((cred) => ({
                 ...cred,
                 id: base64UrlToUint8Array(cred.id)
             }))
@@ -75,45 +96,31 @@ export async function registerPasskeyClient(deviceName = '') {
     }
 
     const attestationResponse = cred.response;
-    const spkiBuffer = typeof attestationResponse.getPublicKey === 'function'
-        ? attestationResponse.getPublicKey()
-        : null;
-    if (!spkiBuffer) {
-        throw new Error('お使いのブラウザはパスキー公開鍵エクスポート(getPublicKey)に対応していません。');
-    }
-
-    const publicKeySpki = bufferToBase64Url(spkiBuffer);
-    const publicKeyAlg = typeof attestationResponse.getPublicKeyAlgorithm === 'function'
-        ? attestationResponse.getPublicKeyAlgorithm()
-        : -7;
     const transports = typeof attestationResponse.getTransports === 'function'
         ? attestationResponse.getTransports()
-        : ['internal'];
-
-    const authDataBuffer = typeof attestationResponse.getAuthenticatorData === 'function'
-        ? attestationResponse.getAuthenticatorData()
-        : null;
-
-    const defaultLabel = deviceName || (navigator.platform ? `${navigator.platform} Passkey` : 'Platform Passkey');
+        : [];
+    const defaultLabel = deviceName || `${detectOsInfo()} Passkey`;
     const rpId = rawOptions?.rp?.id || window.location.hostname;
 
     let verifyRes;
     try {
-        verifyRes = await rawFetch('/api/auth/passkey/register/verify', {
+        verifyRes = await window.fetch('/api/auth/passkey/register/verify', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
             body: JSON.stringify({
-                deviceName: defaultLabel,
-                publicKeySpki,
-                publicKeyAlg,
-                credential: {
+                challenge_id: challengeId,
+                device_label: defaultLabel,
+                os_info: detectOsInfo(),
+                reauth_proof: extraOpts.reauthProof || null,
+                enroll_session_id: extraOpts.enrollSessionId || null,
+                response: {
                     id: cred.id,
                     rawId: bufferToBase64Url(cred.rawId),
                     type: cred.type,
                     response: {
                         clientDataJSON: bufferToBase64Url(attestationResponse.clientDataJSON),
                         attestationObject: bufferToBase64Url(attestationResponse.attestationObject),
-                        authenticatorData: authDataBuffer ? bufferToBase64Url(authDataBuffer) : undefined,
                         transports
                     }
                 }
@@ -126,7 +133,9 @@ export async function registerPasskeyClient(deviceName = '') {
                     rpId,
                     credentialId: cred.id
                 });
-            } catch (_) {}
+            } catch {
+                // ignore signal cleanup error
+            }
         }
         throw networkErr;
     }
@@ -139,39 +148,47 @@ export async function registerPasskeyClient(deviceName = '') {
                     rpId,
                     credentialId: cred.id
                 });
-            } catch (_) {}
+            } catch {
+                // ignore signal cleanup error
+            }
         }
-        throw new Error(verifyData.error || 'パスキーの検証に失敗しました。');
+        throw new Error(verifyData.message || verifyData.error || 'パスキーの登録検証に失敗しました。');
     }
     return verifyData;
 }
 
-export async function authenticateWithPasskeyClient() {
-    const rawFetch = window.__eaOriginalFetch || window.fetch;
-    const optRes = await rawFetch('/api/auth/passkey/reauth/options', {
+/**
+ * 第7章準拠 WebAuthn パスキー再認証・ロック解除クライアント
+ * - UV=1 必須・signCount クローン検知・セッションローテーションを伴う正規検証を実施
+ */
+export async function authenticateWithPasskeyClient(expectedUserId = null) {
+    const optRes = await window.fetch('/api/auth/passkey/login/options', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({})
     });
-    const rawOptions = await optRes.json().catch(() => ({}));
+    const optPayload = await optRes.json().catch(() => ({}));
     if (!optRes.ok) {
-        const err = new Error(rawOptions.error || 'パスキー認証オプションの取得に失敗しました。');
-        err.code = rawOptions.code;
+        const err = new Error(optPayload.message || optPayload.error || 'パスキー認証オプションの取得に失敗しました。');
+        err.code = optPayload.code;
         throw err;
     }
 
-    let publicKeyOptions;
-    if (typeof PublicKeyCredential.parseRequestOptionsFromJSON === 'function') {
-        publicKeyOptions = PublicKeyCredential.parseRequestOptionsFromJSON(rawOptions);
-    } else {
-        publicKeyOptions = {
-            ...rawOptions,
-            challenge: base64UrlToUint8Array(rawOptions.challenge),
-            allowCredentials: (rawOptions.allowCredentials || []).map(cred => ({
+    const challengeId = optPayload.challenge_id || optPayload.challengeId;
+    const rawOptions = optPayload.options || optPayload;
+
+    const publicKeyOptions = {
+        ...rawOptions,
+        challenge: base64UrlToUint8Array(rawOptions.challenge),
+        userVerification: 'required',
+        allowCredentials: Array.isArray(rawOptions.allowCredentials)
+            ? rawOptions.allowCredentials.map((cred) => ({
                 ...cred,
                 id: base64UrlToUint8Array(cred.id)
             }))
-        };
-    }
+            : undefined
+    };
 
     const cred = await navigator.credentials.get({ publicKey: publicKeyOptions });
     if (!cred || !cred.response) {
@@ -179,11 +196,14 @@ export async function authenticateWithPasskeyClient() {
     }
 
     const assertionResponse = cred.response;
-    const verifyRes = await rawFetch('/api/auth/passkey/reauth/verify', {
+    const verifyRes = await window.fetch('/api/auth/passkey/login/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
-            credential: {
+            challenge_id: challengeId,
+            expected_user_id: expectedUserId || undefined,
+            response: {
                 id: cred.id,
                 rawId: bufferToBase64Url(cred.rawId),
                 type: cred.type,
@@ -201,19 +221,9 @@ export async function authenticateWithPasskeyClient() {
 
     const verifyData = await verifyRes.json().catch(() => ({}));
     if (!verifyRes.ok) {
-        if (
-            verifyData.code === 'CREDENTIAL_NOT_FOUND' &&
-            verifyData.credentialId &&
-            typeof PublicKeyCredential.signalUnknownCredential === 'function'
-        ) {
-            try {
-                await PublicKeyCredential.signalUnknownCredential({
-                    rpId: rawOptions.rpId || window.location.hostname,
-                    credentialId: verifyData.credentialId
-                });
-            } catch (_) {}
-        }
-        throw new Error(verifyData.error || 'パスキー認証の検証に失敗しました。');
+        const err = new Error(verifyData.message || verifyData.error || 'パスキー認証の検証に失敗しました。');
+        err.code = verifyData.code;
+        throw err;
     }
     return verifyData;
 }
@@ -221,6 +231,7 @@ export async function authenticateWithPasskeyClient() {
 const SessionLockModal = ({
     isOpen,
     user,
+    config = {},
     lockCycleCount = 1,
     maxLockCount = 6,
     onUnlock,
@@ -229,9 +240,20 @@ const SessionLockModal = ({
     const dialogRef = useRef(null);
     const [loading, setLoading] = useState(false);
     const [errorMessage, setErrorMessage] = useState('');
-    const [statusMessage, setStatusMessage] = useState('');
     const [hasPasskeys, setHasPasskeys] = useState(false);
     const [passkeySupported, setPasskeySupported] = useState(false);
+    const [passkeyPolicyEnforced, setPasskeyPolicyEnforced] = useState(false);
+
+    const isGoogleUnlockAllowed = !(
+        passkeyPolicyEnforced ||
+        config?.enforcePasskeyLogin === true ||
+        config?.enforce_passkey_login === true ||
+        config?.operationMode === 'enterprise_strict' ||
+        config?.operation_mode === 'enterprise_strict' ||
+        user?.operation_mode === 'enterprise_strict' ||
+        (Array.isArray(config?.allowedAuthMethods) && !config.allowedAuthMethods.includes('google_oauth')) ||
+        (Array.isArray(config?.allowed_auth_methods) && !config.allowed_auth_methods.includes('google_oauth'))
+    );
 
     useEffect(() => {
         const dialog = dialogRef.current;
@@ -248,55 +270,92 @@ const SessionLockModal = ({
     useEffect(() => {
         if (!isOpen) return;
         setErrorMessage('');
-        setStatusMessage('');
 
         isPlatformPasskeySupported().then(setPasskeySupported);
 
-        const rawFetch = window.__eaOriginalFetch || window.fetch;
-        rawFetch('/api/auth/passkey/list', { cache: 'no-store' })
-            .then(r => (r.ok ? r.json() : { passkeys: [] }))
-            .then(data => {
-                setHasPasskeys(Array.isArray(data.passkeys) && data.passkeys.length > 0);
+        window.fetch('/api/auth/passkey/list', { cache: 'no-store', credentials: 'include' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+                if (data) {
+                    const active = (Array.isArray(data.passkeys) ? data.passkeys : []).filter(
+                        (pk) => (pk.status || 'ACTIVE') === 'ACTIVE'
+                    );
+                    setHasPasskeys(active.length > 0);
+                } else {
+                    setHasPasskeys(Boolean(user?.hasPasskeys));
+                }
             })
-            .catch(() => setHasPasskeys(false));
+            .catch(() => setHasPasskeys(Boolean(user?.hasPasskeys)));
+
+        window.fetch('/api/tenant/passkey-policy', { cache: 'no-store', credentials: 'include' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+                const pol = data?.policy || data;
+                if (
+                    data?.operationMode === 'enterprise_strict' ||
+                    pol?.enforce_passkey_login === true ||
+                    (Array.isArray(pol?.allowed_auth_methods) && !pol.allowed_auth_methods.includes('google_oauth') && pol.enforce_passkey_reauth === true)
+                ) {
+                    setPasskeyPolicyEnforced(true);
+                } else {
+                    setPasskeyPolicyEnforced(false);
+                }
+            })
+            .catch(() => {});
     }, [isOpen]);
+
+    // R2-U1: session-lock API の応答で user.hasPasskeys が非同期更新された場合も反映する
+    useEffect(() => {
+        if (user?.hasPasskeys) {
+            setHasPasskeys(true);
+        }
+    }, [user?.hasPasskeys]);
+
+    const verifyUnlockedSameUser = (candidateUser) => {
+        if (!user) return true;
+        if (!candidateUser || typeof candidateUser !== 'object') return false;
+        const lockedUuid = user.user_uuid || null;
+        const unlockedUuid = candidateUser.user_uuid || candidateUser.user_id || null;
+        const lockedEmail = user.email ? String(user.email).toLowerCase() : null;
+        const unlockedEmail = candidateUser.email ? String(candidateUser.email).toLowerCase() : null;
+        const lockedId = user.id !== undefined && user.id !== null ? String(user.id) : null;
+        const unlockedId = candidateUser.id !== undefined && candidateUser.id !== null ? String(candidateUser.id) : null;
+
+        if (lockedUuid && unlockedUuid && lockedUuid !== unlockedUuid) return false;
+        if (lockedEmail && unlockedEmail && lockedEmail !== unlockedEmail) return false;
+        if (!lockedUuid && lockedId && unlockedId && lockedId !== unlockedId) return false;
+
+        return Boolean(
+            (lockedUuid && unlockedUuid && lockedUuid === unlockedUuid) ||
+            (!lockedUuid && lockedEmail && unlockedEmail && lockedEmail === unlockedEmail) ||
+            (!lockedUuid && !lockedEmail && lockedId && unlockedId && lockedId === unlockedId)
+        );
+    };
 
     const handlePasskeyUnlock = async () => {
         setLoading(true);
         setErrorMessage('');
-        setStatusMessage('');
         try {
-            const data = await authenticateWithPasskeyClient();
-            if (data?.user) {
-                onUnlock(data.user);
+            const expectedUuid = user?.user_uuid || null;
+            const data = await authenticateWithPasskeyClient(expectedUuid);
+            const candidate = data?.user || (data?.user_id ? { user_uuid: data.user_id, user_id: data.user_id } : null);
+            if (!verifyUnlockedSameUser(candidate)) {
+                setErrorMessage('ロック中のユーザーと異なるアカウントのパスキーが検知されたため、ログアウトします。');
+                setTimeout(() => onLogout && onLogout(), 1500);
+                return;
             }
+            onUnlock(candidate);
         } catch (err) {
-            if (err?.name === 'NotAllowedError') {
+            if (err?.code === 'LOCK_USER_MISMATCH') {
+                setErrorMessage('ロック中のユーザーと異なるアカウントのパスキーが検知されたため、ログアウトします。');
+                setTimeout(() => onLogout && onLogout(), 1500);
+            } else if (err?.code === 'PASSKEY_CLONE_DETECTED') {
+                setErrorMessage('認証器のクローン疑いを検知したためセッションを強制終了します。');
+                setTimeout(() => onLogout && onLogout(), 1500);
+            } else if (err?.name === 'NotAllowedError') {
                 setErrorMessage('パスキー認証がキャンセルされたか、タイムアウトしました。');
             } else {
                 setErrorMessage(err?.message || 'パスキーによるロック解除に失敗しました。');
-            }
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const handleRegisterAndUnlock = async () => {
-        setLoading(true);
-        setErrorMessage('');
-        setStatusMessage('');
-        try {
-            const data = await registerPasskeyClient();
-            setHasPasskeys(true);
-            setStatusMessage('この端末のパスキー（Touch ID / Windows Hello）を登録し、ロックを解除しました。');
-            if (data?.user) {
-                onUnlock(data.user);
-            }
-        } catch (err) {
-            if (err?.name === 'NotAllowedError') {
-                setErrorMessage('パスキーの登録がキャンセルされました。');
-            } else {
-                setErrorMessage(err?.message || 'パスキーの登録に失敗しました。');
             }
         } finally {
             setLoading(false);
@@ -309,18 +368,23 @@ const SessionLockModal = ({
             setLoading(true);
             setErrorMessage('');
             try {
-                const rawFetch = window.__eaOriginalFetch || window.fetch;
-                const res = await rawFetch('/api/auth/unlock-google', {
+                const res = await window.fetch('/api/auth/unlock-google', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
+                    credentials: 'include',
                     body: JSON.stringify({ code: codeResponse.code })
                 });
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok) {
-                    setErrorMessage(data.error || 'Google再認証に失敗しました。');
+                    setErrorMessage(data.message || data.error || 'Google再認証に失敗しました。');
                     return;
                 }
                 if (data?.user) {
+                    if (!verifyUnlockedSameUser(data.user)) {
+                        setErrorMessage('ロック中のユーザーと異なるアカウントが選択されたため、ログアウトします。');
+                        if (onLogout) onLogout();
+                        return;
+                    }
                     onUnlock(data.user);
                 }
             } catch {
@@ -408,7 +472,7 @@ const SessionLockModal = ({
                             ⚠️ 30分間操作がなかったためセッションを一時ロックしました
                         </p>
                         <p className="text-amber-100/90">
-                            開いている画面や作業状態は保持されています（バーチャルオフィス上は <strong>Offline</strong> 表示に切り替わっています）。再開するには本人確認を行ってください。
+                            再開するには登録済みパスキー（UV=1 生体認証／PIN）または正規の再認証を行ってください。ロック中の新規パスキー追加登録はセキュリティ上禁止されています。
                         </p>
                         <p className="mt-2 text-[11px] text-amber-300/90 border-t border-amber-400/20 pt-1.5">
                             ※ あと <strong>{remainingCycles}回（約{remainingMinutes}分）</strong> 無操作が継続すると（計{maxLockCount}回達成時）、自動的に完全ログアウトされます。
@@ -418,12 +482,6 @@ const SessionLockModal = ({
                     {errorMessage && (
                         <div className="mb-4 px-3.5 py-2.5 rounded-lg bg-red-500/20 border border-red-400/40 text-xs text-red-200">
                             {errorMessage}
-                        </div>
-                    )}
-
-                    {statusMessage && (
-                        <div className="mb-4 px-3.5 py-2.5 rounded-lg bg-emerald-500/20 border border-emerald-400/40 text-xs text-emerald-200">
-                            {statusMessage}
                         </div>
                     )}
 
@@ -441,30 +499,26 @@ const SessionLockModal = ({
                             </button>
                         )}
 
-                        <button
-                            type="button"
-                            disabled={loading}
-                            onClick={() => googleReauth()}
-                            className={`w-full py-3 px-4 rounded-xl font-semibold text-sm transition flex items-center justify-center gap-2 cursor-pointer ${
-                                hasPasskeys && passkeySupported
-                                    ? 'bg-white/10 hover:bg-white/20 text-white border border-white/20'
-                                    : 'bg-blue-600 hover:bg-blue-500 text-white shadow-lg shadow-blue-600/30'
-                            } disabled:opacity-50`}
-                        >
-                            <span>🌐</span>
-                            <span>{loading ? '認証処理中...' : 'Google アカウントで再認証してロック解除'}</span>
-                        </button>
-
-                        {!hasPasskeys && passkeySupported && (
+                        {isGoogleUnlockAllowed && (
                             <button
                                 type="button"
                                 disabled={loading}
-                                onClick={handleRegisterAndUnlock}
-                                className="w-full py-2.5 px-4 rounded-xl bg-emerald-600/25 hover:bg-emerald-600/35 border border-emerald-400/30 text-emerald-200 font-medium text-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                                onClick={() => googleReauth()}
+                                className={`w-full py-3 px-4 rounded-xl font-semibold text-sm transition flex items-center justify-center gap-2 cursor-pointer ${
+                                    hasPasskeys && passkeySupported
+                                        ? 'bg-white/10 hover:bg-white/20 text-white border border-white/20'
+                                        : 'bg-blue-600 hover:bg-blue-500 text-white shadow-lg shadow-blue-600/30'
+                                } disabled:opacity-50`}
                             >
-                                <span>✨</span>
-                                <span>この端末のパスキー（Touch ID 等）を登録して即座にロック解除</span>
+                                <span>🌐</span>
+                                <span>{loading ? '認証処理中...' : 'Google アカウントで再認証してロック解除'}</span>
                             </button>
+                        )}
+
+                        {!hasPasskeys && (
+                            <p className="text-[11px] text-gray-300 bg-white/5 border border-white/10 rounded-lg px-3 py-2 leading-relaxed">
+                                ※ 登録済みパスキーがありません。再認証でロック解除後、「システム設定 → 一般（ユーザー設定）」からパスキーを登録してください。
+                            </p>
                         )}
                     </div>
 

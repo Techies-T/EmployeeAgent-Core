@@ -17,11 +17,128 @@ const mcpChatRouter = require('./routes/mcpChat.cjs');
 const llmAdapter = require('./services/llmAdapter.cjs');
 const pluginManager = require('./services/pluginManager.cjs');
 const ztaPdpService = require('./services/ztaPdpService.cjs');
+const net = require('net');
+const sessionService = require('./services/sessionService.cjs');
+const passkeyService = require('./services/passkeyService.cjs');
+const auditService = require('./services/auditService.cjs');
+const iamService = require('./services/iamService.cjs');
+const changeRoleService = require('./services/changeRoleService.cjs');
+const { createPasskeyAuthRouter } = require('./routes/passkeyAuth.cjs');
+const { createIamChangeRoleRouter } = require('./routes/iamChangeRole.cjs');
+const { createPdpGovernanceRouter } = require('./routes/pdpGovernance.cjs');
+const { createAuditRouter } = require('./routes/audit.cjs');
 
-// クライアントのIPアドレスおよびUser-AgentからZTA用のハッシュを生成するヘルパー関数
+// N-A1: Node 20 の unhandledRejection によるプロセス終了を防止する安全網
+process.on('unhandledRejection', (reason) => {
+    console.error('[ZTA] Unhandled Promise Rejection:', reason instanceof Error ? reason.message : String(reason));
+});
+
+// N-A1: fire-and-forget 監査呼び出しの未処理 Promise Rejection を確実に捕捉するラッパー
+function safeAuditLog(payload) {
+    try {
+        const res = auditDb.logEvent(payload);
+        if (res && typeof res.catch === 'function') {
+            res.catch((err) => {
+                console.error('[Audit] Non-blocking audit log error:', err?.message || err);
+            });
+        }
+    } catch (err) {
+        console.error('[Audit] Sync audit log error:', err?.message || err);
+    }
+}
+
+// M-01 共通ヘルパー: Google OAuth の許可判定（Solo 既定では許可・Enterprise Strict / enforce_passkey_login 下では 403 遮断）
+async function assertGoogleOAuthAllowed(tenantId = db.DEFAULT_TENANT_ID) {
+    const loaded = await db.withRlsTransaction('ea_app_role', { tenant_id: tenantId }, async (tx) => {
+        const policy = await tx.get(`SELECT * FROM tenant_passkey_policies WHERE tenant_id = ?`, [tenantId]);
+        const tenant = await tx.get(`SELECT operation_mode FROM tenants WHERE tenant_id = ?`, [tenantId]);
+        return { policy: policy || {}, operationMode: (tenant && tenant.operation_mode) || 'solo' };
+    });
+    const { policy, operationMode } = loaded;
+    const rawAllowed = sessionService.parseJsonArray(
+        policy.allowed_auth_methods,
+        ['webauthn_passkey', 'totp_mfa', 'password_fallback', 'google_oauth']
+    );
+    const allowedWithSoloDefault = (
+        operationMode === 'solo'
+        && !policy.enforce_passkey_login
+        && !rawAllowed.includes('google_oauth')
+        && rawAllowed.includes('password_fallback')
+    )
+        ? [...rawAllowed, 'google_oauth']
+        : rawAllowed;
+
+    return sessionService.checkAllowedAuthMethod({
+        tenantId,
+        authMethod: 'google_oauth',
+        allowedMethodsOverride: allowedWithSoloDefault,
+        operationMode
+    });
+}
+
+// M-28 / rv-4: SSRF / メタデータ IP / IPv4-mapped IPv6 / DNS リバインディングドメイン遮断ヘルパー
+function assertSafeConfigUrl(rawUrl, fieldName) {
+    if (!rawUrl) return;
+    let parsed;
+    try {
+        parsed = new URL(String(rawUrl).trim());
+    } catch (_) {
+        throw new Error(`${fieldName} の URL 形式が不正です。`);
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+        throw new Error(`${fieldName} には http/https のみ許可されます。`);
+    }
+    const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const normalizedHost = rawHost.startsWith('::ffff:') ? rawHost.slice(7) : rawHost;
+
+    // 16進/10進短縮 IPv4-mapped 表記（例: ::ffff:a9fe:a9fe / ::ffff:7f00:1）も展開検査
+    let ipv4Candidate = normalizedHost;
+    const hexMapped = rawHost.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+    if (hexMapped) {
+        const hi = parseInt(hexMapped[1], 16);
+        const lo = parseInt(hexMapped[2], 16);
+        ipv4Candidate = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+    }
+
+    const blockedHosts = new Set([
+        '169.254.169.254',
+        'metadata.google.internal',
+        'metadata',
+        '100.100.100.200',
+        'fd00:ec2::254',
+        '0.0.0.0',
+        '::'
+    ]);
+    const rebindingSuffixes = ['.nip.io', '.sslip.io', '.xip.io', '.localtest.me'];
+    if (
+        blockedHosts.has(rawHost)
+        || blockedHosts.has(ipv4Candidate)
+        || ipv4Candidate.startsWith('169.254.')
+        || ipv4Candidate.startsWith('0.')
+        || rawHost.startsWith('fe80:')
+        || rawHost.startsWith('fc')
+        || rawHost.startsWith('fd')
+        || rebindingSuffixes.some((suf) => rawHost === suf.slice(1) || rawHost.endsWith(suf))
+    ) {
+        throw new Error(`${fieldName} にクラウドメタデータ／リンクローカル／リバインディング用アドレスは設定できません（SSRF 防御）。`);
+    }
+    if (process.env.NODE_ENV === 'production') {
+        if (
+            ipv4Candidate === '127.0.0.1'
+            || ipv4Candidate.startsWith('127.')
+            || rawHost === '::1'
+            || rawHost === 'localhost'
+        ) {
+            throw new Error(`${fieldName} に本番環境でループバックアドレスは設定できません（SSRF 防御）。`);
+        }
+    }
+}
+
+// クライアントのIPアドレスおよびUser-AgentからZTA用のハッシュを生成するヘルパー関数（M-26: req.ip + net.isIP 検証）
 function getContextHashes(req) {
-    const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.ip || req.socket.remoteAddress || '';
-    const ua = req.headers['user-agent'] || '';
+    const rawIp = String(req.ip || req.socket?.remoteAddress || '127.0.0.1').replace(/^::ffff:/, '').trim();
+    const ip = net.isIP(rawIp) ? rawIp : '127.0.0.1';
+    const ua = String(req.headers['user-agent'] || '').slice(0, 512);
     
     const ipHash = crypto.createHash('sha256').update(ip).digest('hex');
     const uaHash = crypto.createHash('sha256').update(ua).digest('hex');
@@ -44,74 +161,8 @@ async function getSessionLockMaxCount() {
     return DEFAULT_SESSION_LOCK_MAX_COUNT;
 }
 
-// WebAuthn (Passkey) チャレンジの一時保存ストア (5分間有効)
-const webauthnChallenges = new Map();
-
-function saveWebauthnChallenge(userId, challengeOrType, maybeType) {
-    const now = Date.now();
-    for (const [k, v] of webauthnChallenges.entries()) {
-        if (v.expiresAt < now) webauthnChallenges.delete(k);
-    }
-    const isKnownType = (val) => val === 'create' || val === 'get';
-    const type = isKnownType(maybeType) ? maybeType : challengeOrType;
-    const challenge = isKnownType(maybeType) ? challengeOrType : maybeType;
-    const key = `${userId}:${type}`;
-    webauthnChallenges.set(key, {
-        challenge,
-        userId: Number(userId),
-        type,
-        expiresAt: now + 5 * 60 * 1000
-    });
-}
-
-function consumeWebauthnChallenge(userId, type) {
-    const key = `${userId}:${type}`;
-    const entry = webauthnChallenges.get(key);
-    webauthnChallenges.delete(key);
-    if (!entry || entry.expiresAt < Date.now()) return null;
-    return entry.challenge;
-}
-
-function getRpId(req) {
-    if (req.headers.origin) {
-        try {
-            const originUrl = new URL(req.headers.origin);
-            if (originUrl.hostname) return originUrl.hostname;
-        } catch (_) {}
-    }
-    if (req.headers.referer) {
-        try {
-            const refUrl = new URL(req.headers.referer);
-            if (refUrl.hostname) return refUrl.hostname;
-        } catch (_) {}
-    }
-    const rawHost = (req.headers['x-forwarded-host'] || req.headers.host || req.hostname || 'localhost').split(',')[0].trim();
-    return rawHost.replace(/:\d+$/, '');
-}
-
-function getExpectedOrigins(req) {
-    const rawHost = (req.headers['x-forwarded-host'] || req.headers.host || 'localhost').split(',')[0].trim();
-    const rpId = getRpId(req);
-    const origins = new Set([
-        `https://${rawHost}`,
-        `http://${rawHost}`,
-        `https://${rpId}`,
-        `http://${rpId}`,
-        'http://localhost:5173',
-        'http://localhost:3000',
-        'http://127.0.0.1:5173',
-        'http://127.0.0.1:3000'
-    ]);
-    if (req.headers.origin) {
-        try {
-            const url = new URL(req.headers.origin);
-            if (url.hostname === rpId) {
-                origins.add(url.origin);
-            }
-        } catch (_) {}
-    }
-    return Array.from(origins);
-}
+// Legacy hand-rolled WebAuthn challenge map & Host-header RP ID helpers removed
+// (Replaced by Chapter 7 passkeyService.cjs & routes/passkeyAuth.cjs)
 
 function getSessionCookieOptions(req, maxAge = 7 * 24 * 60 * 60 * 1000) {
     const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https' || (req.headers.origin && req.headers.origin.startsWith('https://'));
@@ -133,6 +184,9 @@ function clearSessionCookie(req, res) {
         path: '/'
     });
     res.clearCookie('token');
+    try {
+        sessionService.clearSessionCookies(res, { secure: sessionService.isSecureCookieMode(req) });
+    } catch (_) {}
 }
 
 function getDefaultOnlineStatusText(user) {
@@ -202,10 +256,67 @@ if (!process.env.DB_ENCRYPTION_KEY) {
     }
 }
 
+// Fail-Closed Production Auth Safety & Backdoor Guards (Chapter 7 §5.1 / §5.3)
+sessionService.assertProductionAuthSafety(process.env);
+sessionService.assertNoProductionAuthBackdoors(process.env);
+
 const app = express();
 const port = process.env.PORT || 3000;
 
-app.use(cors());
+// M-26: trust proxy は明示設定された LB CIDR / loopback のみに限定（無条件 X-Forwarded-For 信頼禁止）
+app.set('trust proxy', process.env.TRUST_PROXY_CIDRS || 'loopback');
+
+// ZTA CORS allowlist (Origin-restricted, no wildcard credentials)
+const configuredOrigins = String(
+    process.env.ALLOWED_ORIGINS || process.env.WEBAUTHN_EXPECTED_ORIGINS || ''
+)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+const defaultDevOrigins = process.env.NODE_ENV === 'production'
+    ? []
+    : [
+        'http://localhost:5173',
+        'http://127.0.0.1:5173',
+        'http://localhost:3000',
+        'http://127.0.0.1:3000',
+        `http://localhost:${port}`,
+        `http://127.0.0.1:${port}`
+    ];
+const allowedOriginSet = new Set([...configuredOrigins, ...defaultDevOrigins]);
+
+// Sandboxed plugin iframes (sandbox="allow-scripts allow-forms" without allow-same-origin)
+// send Origin: "null" when calling widget-scoped Bearer-auth endpoints (/plugin-proxy/*, /api/core/host/*).
+// Allow Origin: "null" ONLY on those endpoints with credentials: false so cookies/privileged tokens are never exposed.
+const SANDBOX_WIDGET_CORS_PREFIXES = ['/plugin-proxy/', '/api/core/host/'];
+
+app.use(cors((req, callback) => {
+    const origin = req.headers.origin;
+    if (!origin) {
+        return callback(null, { origin: true, credentials: true });
+    }
+    if (allowedOriginSet.has(origin)) {
+        return callback(null, { origin: true, credentials: true });
+    }
+    if (origin === 'null' && SANDBOX_WIDGET_CORS_PREFIXES.some((prefix) => req.path.startsWith(prefix))) {
+        return callback(null, { origin: 'null', credentials: false });
+    }
+    return callback(new Error(`CORS policy violation: origin '${origin}' is not allowed`));
+}));
+
+// Global Security Headers (Clickjacking / MIME sniffing / Framing / XSS prevention - C-4 & R-1)
+// 親画面に 'unsafe-inline' は付与せず、Google Sign-In (GSI) のみ明示許可
+app.use((req, res, next) => {
+    res.setHeader(
+        'Content-Security-Policy',
+        "frame-ancestors 'none'; script-src 'self' https://accounts.google.com/gsi/client; connect-src 'self' https://accounts.google.com; frame-src 'self' https://accounts.google.com; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style"
+    );
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+});
+
 app.use(express.json({ limit: '50mb' }));
 app.use(cookieParser());
 
@@ -228,17 +339,53 @@ app.get('/api/health', (req, res) => {
     res.json({ status: 'ok', message: 'Server is running' });
 });
 
-// Deep Research Published Reports (Public via UUID)
+// GenUI / LiveConcierge Sandboxed Preview Frame (R-1b: 親画面 CSP から完全分離された不透明オリジン＋独自 CSP)
+app.get('/sandbox-preview-frame', (req, res) => {
+    res.setHeader(
+        'Content-Security-Policy',
+        "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com; style-src 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com; img-src data: https: blob:; font-src data: https:; connect-src 'none'; frame-ancestors 'self'"
+    );
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('text/html; charset=utf-8');
+    res.send(`<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body>
+<script>
+(function () {
+    function handleRenderMessage(e) {
+        if (e.source === window.parent && e.data && e.data.type === 'EA_SANDBOX_RENDER' && typeof e.data.html === 'string') {
+            document.open();
+            document.write(e.data.html);
+            document.close();
+        }
+    }
+    window.addEventListener('message', handleRenderMessage);
+    if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'EA_SANDBOX_READY' }, '*');
+    }
+})();
+</script>
+</body>
+</html>`);
+});
+
+// Deep Research Published Reports (M-27: Sandboxed CSP + strict MIME allowlist to prevent Stored XSS)
+const ALLOWED_REPORT_MIME_TYPES = new Set(['text/html', 'text/plain', 'image/svg+xml']);
 app.get('/reports/:id', requireAuthPage, (req, res) => {
-    // Strip .html if provided by the user for convenience
     const id = req.params.id.replace(/\.html$/, '');
-    
+
     db.get("SELECT content, mime_type FROM published_reports WHERE id = ?", [id], (err, row) => {
         if (err || !row) {
             return res.status(404).send('<h1>404 Not Found</h1><p>The requested report does not exist or has been removed.</p>');
         }
-        res.type(row.mime_type || 'text/html');
-        // Serve raw content directly
+        const safeMime = ALLOWED_REPORT_MIME_TYPES.has(row.mime_type) ? row.mime_type : 'text/plain';
+        res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: https:");
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.type(safeMime);
         res.send(row.content);
     });
 });
@@ -262,11 +409,12 @@ app.get('/api/config', async (req, res) => {
         }
 
         // Verify session token for sensitive configuration fields (ZTA enforcement)
+        // U-18: レガシー token Cookie に加え、パスキーセッション（ea_access_token 等）にも対応
         let isAuthenticatedSession = false;
         const token = req.cookies?.token;
         if (token) {
             try {
-                const decoded = jwt.verify(token, process.env.JWT_SECRET || 'secret');
+                const decoded = jwt.verify(token, sessionService.getJwtSecret());
                 const hashes = getContextHashes(req);
                 const isContextValid = !decoded.ip_hash || (decoded.ip_hash === hashes.ipHash && decoded.ua_hash === hashes.uaHash);
                 if (isContextValid && decoded.id) {
@@ -278,7 +426,29 @@ app.get('/api/config', async (req, res) => {
             } catch (_) {
                 isAuthenticatedSession = false;
             }
+        } else if (sessionService && typeof sessionService.authenticateRequest === 'function') {
+            try {
+                await new Promise((resolve) => {
+                    sessionService.authenticateRequest(req, res, () => resolve());
+                });
+                if (req.user && (req.user.user_uuid || req.user.sub || req.user.id)) {
+                    isAuthenticatedSession = true;
+                }
+            } catch (_) {
+                isAuthenticatedSession = false;
+            }
         }
+
+        // U-18: ログイン前でも公開してよいテナントポリシーフラグ（strict / enforcePasskeyLogin）を取得
+        let operationMode = 'solo';
+        let enforcePasskeyLogin = false;
+        try {
+            const tenantCtx = await passkeyService.getTenantPasskeyPolicy({ tenantId: db.DEFAULT_TENANT_ID });
+            if (tenantCtx) {
+                operationMode = tenantCtx.operationMode || 'solo';
+                enforcePasskeyLogin = Boolean(tenantCtx.policy?.enforce_passkey_login);
+            }
+        } catch (_) {}
 
         const sessionLockMaxCount = await getSessionLockMaxCount();
         const pluginCatalogData = await pluginManager.getFullPluginCatalog();
@@ -292,6 +462,8 @@ app.get('/api/config', async (req, res) => {
                 isGeminiConfigured: !!geminiKey,
                 isClaudeConfigured: !!claudeKey,
                 aiProvider,
+                operationMode,
+                enforcePasskeyLogin,
                 sessionLockMaxCount,
                 installedWidgets: pluginCatalogData.installedWidgets,
                 availableAddons: pluginCatalogData.availableAddons,
@@ -461,19 +633,8 @@ app.get('/api/config', async (req, res) => {
     }
 });
 
+// ZTA Fail-Closed: Never auto-inject unauthenticated admin privileges
 async function requireAuthIfConfigured(req, res, next) {
-    try {
-        const clientId = await db.getSetting('GOOGLE_CLIENT_ID') || process.env.VITE_GOOGLE_CLIENT_ID;
-        const clientSecret = await db.getSetting('GOOGLE_CLIENT_SECRET') || process.env.GOOGLE_CLIENT_SECRET;
-        const isConfigured = !!(clientId && clientSecret);
-
-        if (!isConfigured) {
-            req.user = { id: 0, email: 'system@init', role: 'admin', allowed_actions: ['*'] };
-            return next();
-        }
-    } catch (e) {
-        console.error("Config check in auth middleware error:", e);
-    }
     return requireAuth(req, res, next);
 }
 
@@ -493,13 +654,51 @@ app.post('/api/config', requireAuthIfConfigured, async (req, res) => {
             await db.setSetting('FIRST_ADMIN_PENDING', 'true');
         }
 
+        // M-28: 未設定時ワイルドカード昇格を廃止。システム設定変更には明示的な Change Role または許可済み権限が必須
         const allowedActions = req.user?.allowed_actions || [];
-        const hasWildcard = allowedActions.includes('*') || req.user?.id === 0 || !isConfigured;
-        const hasSysSettings = hasWildcard || allowedActions.includes('action:manage_system_settings');
-        const hasWorkPolicy = hasWildcard || allowedActions.includes('action:manage_work_policy');
-        const hasWorkflowEdit = hasWildcard || allowedActions.includes('action:edit_workflow_model') || hasSysSettings;
-        const hasRagManage = hasWildcard || allowedActions.includes('action:manage_rag_folders') || hasSysSettings;
-        const hasRolesManage = hasWildcard || allowedActions.includes('action:manage_roles');
+        const assumedRole = req.user?.assumed_role || null;
+        const hasControlAssumed = ['iam-admin', 'pdp-admin', 'root-breakglass'].includes(assumedRole);
+        const hasMcpAssumed = ['mcp-admin', 'mcp-pdp-editor', 'pdp-admin', 'root-breakglass'].includes(assumedRole);
+        const hasSysSettings = hasControlAssumed || allowedActions.includes('action:manage_system_settings');
+        const hasWorkPolicy = hasSysSettings || allowedActions.includes('action:manage_work_policy');
+        const hasWorkflowEdit = hasSysSettings || allowedActions.includes('action:edit_workflow_model');
+        const hasRagManage = hasSysSettings || allowedActions.includes('action:manage_rag_folders');
+
+        // システム設定フィールドが含まれているのに権限がない場合はサイレント無視せず明示的に 403 を返す
+        const hasSystemConfigPayload = Boolean(
+            googleClientId || googleClientSecret || geminiApiKey || claudeApiKey ||
+            aiProvider !== undefined || googleDriveRootId !== undefined ||
+            mcpClientId !== undefined || mcpClientSecret !== undefined ||
+            mcpChatSystemInstruction !== undefined || mcpChatMaxTurns !== undefined ||
+            localAiEnabled !== undefined || localAiModel !== undefined || localAiTemperature !== undefined ||
+            antigravityAgentModel !== undefined || antigravityAgentInstructions !== undefined ||
+            antigravityAgentSafetyPolicy !== undefined || antigravityAgentExternalPolicyEnabled !== undefined ||
+            antigravityAgentMcpServers !== undefined || geminiLiveAvailableModels !== undefined ||
+            geminiLiveDefaultModel !== undefined || sessionLockMaxCount !== undefined
+        );
+        if (hasSystemConfigPayload && !hasSysSettings) {
+            return res.status(403).json({
+                error: 'システム設定（API キー等）の保存には iam-admin または pdp-admin への Change Role が必要です。',
+                code: 'CHANGE_ROLE_REQUIRED'
+            });
+        }
+
+        // M-28: SSRF 防止のため外部接続先 URL 設定時は Change Role 必須＋メタデータ IP 検証
+        if (mcpServerEndpoint !== undefined || mcpTokenUrl !== undefined || localAiHost !== undefined) {
+            if (!hasMcpAssumed && !hasControlAssumed) {
+                return res.status(403).json({
+                    error: 'MCP / Local AI エンドポイントの変更には mcp-admin または pdp-admin の Change Role が必要です。',
+                    code: 'CHANGE_ROLE_REQUIRED'
+                });
+            }
+            try {
+                if (mcpServerEndpoint) assertSafeConfigUrl(mcpServerEndpoint, 'MCP_SERVER_ENDPOINT');
+                if (mcpTokenUrl) assertSafeConfigUrl(mcpTokenUrl, 'MCP_TOKEN_URL');
+                if (localAiHost) assertSafeConfigUrl(localAiHost, 'LOCAL_AI_HOST');
+            } catch (urlErr) {
+                return res.status(400).json({ error: urlErr.message, code: 'SSRF_URL_BLOCKED' });
+            }
+        }
 
         // Manage Work Policy field
         if (companyWorkPolicy !== undefined) {
@@ -626,23 +825,12 @@ app.post('/api/config', requireAuthIfConfigured, async (req, res) => {
             await db.setSetting('GOOGLE_DRIVE_RAG_FOLDERS', JSON.stringify(googleDriveRagFolders));
         }
 
-        if (req.body.rbacPolicies) {
-            if (!hasRolesManage) return res.status(403).json({ error: 'Permission denied. Requires action:manage_roles' });
-            
-            // Safety Validation: Safeguard 1 - Policy check for lockout prevention
-            const newPolicies = req.body.rbacPolicies;
-            const adminPolicy = newPolicies.admin;
-            if (!adminPolicy) {
-                return res.status(400).json({ error: 'Cannot save policy: admin role definition is missing.' });
-            }
-            const allowedActions = adminPolicy.allowed_actions || [];
-            const hasRequiredActions = allowedActions.includes('*') || 
-                (allowedActions.includes('action:manage_roles') && allowedActions.includes('action:manage_system_settings'));
-            if (!hasRequiredActions) {
-                return res.status(400).json({ error: 'Cannot save policy: admin role must retain manage_roles and manage_system_settings permissions.' });
-            }
-
-            await db.setSetting('RBAC_POLICIES', JSON.stringify(newPolicies));
+        // ZTA Security Hardening: Block direct RBAC_POLICIES overwrite bypass via /api/config
+        if (req.body.rbacPolicies !== undefined) {
+            return res.status(403).json({
+                error: 'PDP ポリシー（RBAC_POLICIES）の /api/config 経由の直接上書きは禁止されています。Change Role および JIT リース取得の上、/api/pdp/policies API を使用してください。',
+                code: 'PDP_GOVERNANCE_REQUIRED'
+            });
         }
 
         // Manage Default Workflow
@@ -652,7 +840,7 @@ app.post('/api/config', requireAuthIfConfigured, async (req, res) => {
         }
 
         // 成功を監査ログに記録
-        auditDb.logEvent({
+        safeAuditLog({
             userId: req.user.id,
             userEmail: req.user.email,
             eventType: 'config_changed',
@@ -667,7 +855,7 @@ app.post('/api/config', requireAuthIfConfigured, async (req, res) => {
         console.error("Save Config Error:", error);
         
         // 失敗を監査ログに記録
-        auditDb.logEvent({
+        safeAuditLog({
             userId: req?.user?.id || null,
             userEmail: req?.user?.email || null,
             eventType: 'config_changed',
@@ -705,6 +893,9 @@ app.use('/api/pods', requireAuth, podsModule.router);
 // Knowledge Base MCP Server route
 const knowledgeMcpModule = require('./routes/knowledgeMcp.cjs');
 app.use('/api/mcp/knowledge', knowledgeMcpModule.router);
+
+const datamartMcpModule = require('./routes/datamartMcp.cjs');
+app.use('/api/mcp/datamart', datamartMcpModule.router);
 
 // Gemma 4 Local AI MCP Server route
 const gemmaMcpRouter = require('./routes/gemmaMcp.cjs');
@@ -813,10 +1004,14 @@ app.post('/api/gemma/stream', requireAuth, async (req, res) => {
 // Skill Management Routes
 app.use('/api/skills', requireAuth, require('./routes/skills.cjs'));
 
-// MCP Servers requires either manage_system_settings or manage_roles
+// R-S3: MCP Servers requires manage_mcp_servers (mcp-admin, excluding pdp-editor) or manage_system_settings (pdp-admin/root)
 const requireMcpAdminPermission = (req, res, next) => {
     const allowed = req.user.allowed_actions || [];
-    if (allowed.includes('*') || allowed.includes('action:manage_system_settings') || allowed.includes('action:manage_roles')) {
+    const assumedRole = req.user?.assumed_role || null;
+    if (assumedRole === 'mcp-pdp-editor') {
+        return res.status(403).json({ error: 'Permission denied: mcp-pdp-editor is scoped to PDP policies only' });
+    }
+    if (allowed.includes('*') || allowed.includes('action:manage_mcp_servers') || allowed.includes('action:manage_system_settings')) {
         next();
     } else {
         res.status(403).json({ error: 'Permission denied' });
@@ -1119,21 +1314,25 @@ app.post('/api/mcp/tool', requireWidgetAccess('app:mcp-chat'), requirePermission
         const allowedWidgets = req.user.allowed_widgets || [];
         if (!allowedWidgets.includes('*') && !allowedWidgets.includes(`mcp:${serverId}`)) {
             console.warn(`[SECURITY AUDIT] 🚨 DOUBLE-CHECK BLOCKED: User '${req.user?.email}' attempted access to unauthorized MCP server '${serverId}'`);
-            await auditDb.logEvent({
-                userId: req.user?.id || null,
-                userEmail: req.user?.email || null,
-                eventType: 'mcp_tool_access_blocked',
-                action: `BLOCKED_UNAUTHORIZED_SERVER_ACCESS: ${serverId}`,
-                status: 'blocked',
-                req: req,
-                details: {
-                    serverId,
-                    toolName: name,
-                    arguments: args,
-                    reason: `Requires widget access: mcp:${serverId}`,
-                    doubleCheckEnforced: true
-                }
-            });
+            try {
+                await auditDb.logEvent({
+                    userId: req.user?.id || null,
+                    userEmail: req.user?.email || null,
+                    eventType: 'mcp_tool_access_blocked',
+                    action: `BLOCKED_UNAUTHORIZED_SERVER_ACCESS: ${serverId}`,
+                    status: 'blocked',
+                    req: req,
+                    details: {
+                        serverId,
+                        toolName: name,
+                        arguments: args,
+                        reason: `Requires widget access: mcp:${serverId}`,
+                        doubleCheckEnforced: true
+                    }
+                });
+            } catch (auditErr) {
+                console.error('[Audit] MCP block audit error:', auditErr?.message || auditErr);
+            }
             return res.status(403).json({ error: `Access denied. Requires widget access: mcp:${serverId}` });
         }
     }
@@ -1147,10 +1346,29 @@ app.post('/api/mcp/tool', requireWidgetAccess('app:mcp-chat'), requirePermission
     }
 });
 
-// Auth: Exchange code for token
+// Auth: Exchange code for token (M-01: enforceAllowedAuthMethod gate + C-3: no arbitrary first-admin escalation)
 app.post('/api/auth/google', async (req, res) => {
     const { code } = req.body;
     try {
+        // M-01 Fail-Closed: Check tenant auth method policy before accepting Google OAuth
+        try {
+            const authMethodCheck = await assertGoogleOAuthAllowed(db.DEFAULT_TENANT_ID);
+            if (!authMethodCheck || !authMethodCheck.allowed) {
+                return res.status(403).json({
+                    error: authMethodCheck?.message || 'テナントポリシーにより Google OAuth ログインは無効化されています。パスキーでログインしてください。',
+                    code: authMethodCheck?.code || 'AUTH_METHOD_FORBIDDEN'
+                });
+            }
+        } catch (policyErr) {
+            if (policyErr && policyErr.statusCode === 403) {
+                return res.status(403).json({
+                    error: policyErr.message || 'テナントポリシーにより Google OAuth ログインは無効化されています。パスキーでログインしてください。',
+                    code: policyErr.code || 'AUTH_METHOD_FORBIDDEN'
+                });
+            }
+            throw policyErr;
+        }
+
         const oAuth2Client = await getOAuthClient();
         if (!oAuth2Client) {
             return res.status(500).json({ error: 'Server not configured' });
@@ -1177,7 +1395,7 @@ app.post('/api/auth/google', async (req, res) => {
         const expiryDate = tokens.expiry_date || null;
 
         // 1. Check if user already exists
-        db.get("SELECT * FROM users WHERE google_id = ? OR email = ?", [googleId, email], (err, existingUser) => {
+        db.get("SELECT * FROM users WHERE google_id = ? OR email = ?", [googleId, email], async (err, existingUser) => {
             if (err) return res.status(500).json({ error: 'Database error' });
 
             const proceedWithLogin = async (role) => {
@@ -1251,12 +1469,12 @@ app.post('/api/auth/google', async (req, res) => {
                                 ip_hash: hashes.ipHash,
                                 ua_hash: hashes.uaHash
                             },
-                            process.env.JWT_SECRET || 'secret',
+                            sessionService.getJwtSecret(),
                             { expiresIn: '7d' }
                         );
 
                         // 監査ログに成功を記録
-                        auditDb.logEvent({
+                        safeAuditLog({
                             userId: userId,
                             userEmail: email,
                             eventType: 'login_success',
@@ -1321,88 +1539,171 @@ app.post('/api/auth/google', async (req, res) => {
                 );
             };
 
-            // Check if there are any active admin users in the system
-            db.get("SELECT COUNT(*) as adminCount FROM users WHERE role LIKE '%admin%'", [], async (adminErr, adminResult) => {
-                if (adminErr) return res.status(500).json({ error: 'Database error' });
-                const hasAdmin = Number(adminResult?.adminCount || 0) > 0;
+            // C-3: 初回ブートストラップ判定は ACTIVATION_COMPLETED ＆ user_assumeable_roles 存在を併用し、
+            // ZSP 移行後に招待外の Google アカウントが admin 昇格する抜け道を完全封鎖する。
+            // またログイン時に Standing users.role='admin' を直接付与する処理を廃止（常に 'user'）。
+            const bootstrapInitialRootRolesIfEmpty = async (targetUser) => {
+                if (!targetUser || !targetUser.user_uuid) return;
+                const cntRow = await new Promise((resolve) => {
+                    db.get("SELECT COUNT(*) AS cnt FROM user_assumeable_roles", [], (e, r) => resolve(r || { cnt: 0 }));
+                });
+                if (Number(cntRow.cnt || 0) > 0) return;
 
-                if (existingUser) {
-                    // If no admin exists in the system yet, promote this existing user to admin
-                    if (!hasAdmin) {
-                        await db.setSetting('ACTIVATION_COMPLETED', 'true');
-                        proceedWithLogin('admin');
-                    } else {
-                        proceedWithLogin(existingUser.role || 'user');
+                const tenantId = targetUser.tenant_id || db.DEFAULT_TENANT_ID;
+                const initialRoles = [
+                    'root-breakglass',
+                    'iam-admin',
+                    'pdp-admin',
+                    'audit-admin',
+                    'mcp-admin',
+                    'knowledge-admin'
+                ];
+                const pastIso = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+                await new Promise((resolve) => {
+                    db.run(
+                        "UPDATE users SET permission_boundary = 'breakglass-boundary' WHERE id = ?",
+                        [targetUser.id],
+                        () => resolve()
+                    );
+                });
+                for (const roleId of initialRoles) {
+                    const insertSql = db.dbType === 'postgres'
+                        ? `INSERT INTO user_assumeable_roles
+                               (assignment_id, tenant_id, user_id, role_id, assigned_by, effective_after)
+                           VALUES (?, ?, ?, ?, ?, ?)
+                           ON CONFLICT (tenant_id, user_id, role_id) DO NOTHING`
+                        : `INSERT OR IGNORE INTO user_assumeable_roles
+                               (assignment_id, tenant_id, user_id, role_id, assigned_by, effective_after)
+                           VALUES (?, ?, ?, ?, ?, ?)`;
+                    await new Promise((resolve) => {
+                        db.run(
+                            insertSql,
+                            [
+                                crypto.randomUUID(),
+                                tenantId,
+                                targetUser.user_uuid,
+                                roleId,
+                                '00000000-0000-0000-0000-000000000000',
+                                pastIso
+                            ],
+                            (insertErr) => {
+                                if (insertErr) console.error(`[ZSP Bootstrap] Failed to grant ${roleId}:`, insertErr.message);
+                                resolve();
+                            }
+                        );
+                    });
+                }
+                console.log(`[ZSP Bootstrap] Granted initial assumeable root/admin roles to first activation user: ${targetUser.email}`);
+            };
+
+            const activationCompleted = (await db.getSetting('ACTIVATION_COMPLETED')) === 'true';
+            const assumeableRow = await new Promise((resolve) => {
+                db.get("SELECT COUNT(*) AS cnt FROM user_assumeable_roles", [], (e, r) => resolve(r || { cnt: 0 }));
+            });
+            const hasAnyPrivilegedBootstrap = activationCompleted || Number(assumeableRow.cnt || 0) > 0;
+
+            if (existingUser) {
+                if (!hasAnyPrivilegedBootstrap) {
+                    await db.setSetting('ACTIVATION_COMPLETED', 'true');
+                }
+                // 既存の初代アクティベーションユーザー（最古の id）かつ user_assumeable_roles が 0 件の場合のみ自動付与
+                if (Number(assumeableRow.cnt || 0) === 0) {
+                    const firstUser = await new Promise((resolve) => {
+                        db.get("SELECT id, email, user_uuid, tenant_id FROM users ORDER BY id ASC LIMIT 1", [], (e, r) => resolve(r || null));
+                    });
+                    if (firstUser && firstUser.id === existingUser.id) {
+                        await bootstrapInitialRootRolesIfEmpty(firstUser);
                     }
+                }
+                proceedWithLogin('user');
+            } else {
+                if (!hasAnyPrivilegedBootstrap) {
+                    const expectedBootstrap = process.env.EA_BOOTSTRAP_TOKEN;
+                    if (expectedBootstrap && req.body?.bootstrap_token !== expectedBootstrap) {
+                        return res.status(403).json({
+                            error: '初回セットアップには有効なブートストラップトークンが必要です。',
+                            code: 'BOOTSTRAP_TOKEN_REQUIRED'
+                        });
+                    }
+                    await db.setSetting('ACTIVATION_COMPLETED', 'true');
+                    // proceedWithLogin 完了後に初回ユーザーへ assumeable_roles を付与するフック
+                    const origProceed = proceedWithLogin;
+                    await origProceed('user');
+                    const firstUser = await new Promise((resolve) => {
+                        db.get("SELECT id, email, user_uuid, tenant_id FROM users WHERE email = ? ORDER BY id ASC LIMIT 1", [email], (e, r) => resolve(r || null));
+                    });
+                    if (firstUser) {
+                        await bootstrapInitialRootRolesIfEmpty(firstUser);
+                    }
+                    return;
                 } else {
-                    // If no admin exists in the system, the very first user MUST be admin
-                    if (!hasAdmin) {
-                        await db.setSetting('ACTIVATION_COMPLETED', 'true');
-                        proceedWithLogin('admin');
-                    } else {
-                        // Not the first admin. Check if they are invited.
-                        db.get("SELECT email, created_at FROM invitations WHERE email = ?", [email], (err, invite) => {
-                            if (err) return res.status(500).json({ error: 'Database error' });
-                            
-                            if (invite) {
-                                // Enforce 3-day expiration limit
-                                const inviteDate = new Date(invite.created_at + 'Z'); // SQLite CURRENT_TIMESTAMP is UTC
-                                const now = new Date();
-                                const diffDays = (now - inviteDate) / (1000 * 60 * 60 * 24);
-                                
-                                if (diffDays <= 3) {
-                                    proceedWithLogin('user');
-                                } else {
-                                    console.log(`Login Rejected: ${email} invitation has expired.`);
-                                    auditDb.logEvent({
-                                        userId: null,
-                                        userEmail: email,
-                                        eventType: 'login_failed',
-                                        action: 'Google Authentication',
-                                        status: 'failure',
-                                        req: req,
-                                        details: { error: 'Invitation expired' }
-                                    });
-                                    res.status(403).json({ error: 'Your invitation has expired (valid for 3 days). Please ask the administrator to invite you again.' });
-                                }
+                    db.get("SELECT email, created_at FROM invitations WHERE email = ?", [email], (err, invite) => {
+                        if (err) return res.status(500).json({ error: 'Database error' });
+
+                        if (invite) {
+                            const inviteDate = new Date(invite.created_at + 'Z');
+                            const now = new Date();
+                            const diffDays = (now - inviteDate) / (1000 * 60 * 60 * 24);
+
+                            if (diffDays <= 3) {
+                                proceedWithLogin('user');
                             } else {
-                                console.log(`Login Rejected: ${email} is not invited.`);
-                                auditDb.logEvent({
+                                console.log(`Login Rejected: ${email} invitation has expired.`);
+                                safeAuditLog({
                                     userId: null,
                                     userEmail: email,
                                     eventType: 'login_failed',
                                     action: 'Google Authentication',
                                     status: 'failure',
                                     req: req,
-                                    details: { error: 'Not invited' }
+                                    details: { error: 'Invitation expired' }
                                 });
-                                res.status(403).json({ error: 'Access denied. You need an invitation from an administrator to access this workspace.' });
+                                res.status(403).json({ error: 'Your invitation has expired (valid for 3 days). Please ask the administrator to invite you again.' });
                             }
-                        });
-                    }
+                        } else {
+                            console.log(`Login Rejected: ${email} is not invited.`);
+                            safeAuditLog({
+                                userId: null,
+                                userEmail: email,
+                                eventType: 'login_failed',
+                                action: 'Google Authentication',
+                                status: 'failure',
+                                req: req,
+                                details: { error: 'Not invited' }
+                            });
+                            res.status(403).json({ error: 'Access denied. You need an invitation from an administrator to access this workspace.' });
+                        }
+                    });
                 }
-            });
+            }
         });
     } catch (error) {
         console.error('Auth Error:', error);
-        auditDb.logEvent({
+        safeAuditLog({
             userId: null,
-            userEmail: req.body?.email || null,
+            userEmail: null,
             eventType: 'login_failed',
             action: 'Google Authentication',
             status: 'failure',
             req: req,
-            details: { error: error.message }
+            details: { error: error?.code || 'google_auth_failed' }
         });
         res.status(500).json({ error: 'Authentication failed' });
     }
 });
 
-// Local Dev / Container Quick Login (strictly restricted to localhost requests)
+// Local Dev Quick Login: Strictly sealed in production & requires explicit dev opt-in
 app.post('/api/auth/local-dev-login', async (req, res) => {
+    if (process.env.NODE_ENV === 'production' || process.env.ALLOW_LOCAL_DEV_LOGIN !== 'true') {
+        return res.status(403).json({
+            error: 'Local dev login is disabled by ZTA security policy.',
+            code: 'LOCAL_DEV_LOGIN_DISABLED'
+        });
+    }
+    const remoteIp = String(req.socket?.remoteAddress || req.ip || '').replace(/^::ffff:/, '');
     const reqHost = (req.headers.host || req.hostname || '').split(':')[0];
-    if (reqHost !== 'localhost' && reqHost !== '127.0.0.1') {
-        return res.status(403).json({ error: 'Local dev login is only available on localhost.' });
+    if (!['127.0.0.1', '::1'].includes(remoteIp) || (reqHost !== 'localhost' && reqHost !== '127.0.0.1')) {
+        return res.status(403).json({ error: 'Local dev login is only available on loopback localhost.' });
     }
     try {
         db.get("SELECT * FROM users WHERE role LIKE '%admin%' ORDER BY id ASC LIMIT 1", [], async (err, adminUser) => {
@@ -1431,7 +1732,7 @@ app.post('/api/auth/local-dev-login', async (req, res) => {
                     ip_hash: hashes.ipHash,
                     ua_hash: hashes.uaHash
                 },
-                process.env.JWT_SECRET || 'secret',
+                sessionService.getJwtSecret(),
                 { expiresIn: '7d' }
             );
             res.cookie('token', token, getSessionCookieOptions(req));
@@ -1459,28 +1760,49 @@ app.post('/api/auth/local-dev-login', async (req, res) => {
 
 // Auth: Check login status
 app.get('/api/auth/me', (req, res) => {
-    const token = req.cookies.token;
+    const cookies = sessionService.extractCookiesFromRequest(req);
+    const passkeyAccessToken = cookies.accessToken || null;
+    const legacyCookieToken = (req.cookies && req.cookies.token) || (cookies.raw && cookies.raw.token) || null;
+    const token = passkeyAccessToken || legacyCookieToken;
     if (!token) return res.status(401).json({ error: 'Not authenticated', code: 'SESSION_EXPIRED' });
 
-    jwt.verify(token, process.env.JWT_SECRET || 'secret', (err, decoded) => {
+    jwt.verify(token, sessionService.getJwtSecret(), { algorithms: ['HS256'] }, (err, decoded) => {
         if (err) {
-            try {
-                const expiredDecoded = jwt.decode(token);
-                if (expiredDecoded && expiredDecoded.id) {
-                    db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [expiredDecoded.id]);
-                    auditDb.logEvent({
-                        userId: expiredDecoded.id,
-                        userEmail: expiredDecoded.email,
-                        eventType: 'session_timeout',
-                        action: 'ZTA JWT Token Expired (/api/auth/me)',
-                        status: 'blocked',
-                        req: req,
-                        details: { reason: 'jwt_expired' }
-                    });
-                }
-            } catch (_) {}
+            // N-A1 / rv-3 N-5: 署名未検証 JWT のクレーム（id / email 等）は一切信頼・DB更新・監査記録しない
+            safeAuditLog({
+                userId: null,
+                userEmail: null,
+                eventType: 'session_timeout',
+                action: 'ZTA JWT Token Rejected (/api/auth/me)',
+                status: 'blocked',
+                req: req,
+                details: { reason: err.name === 'TokenExpiredError' ? 'jwt_expired' : 'jwt_invalid' }
+            });
             clearSessionCookie(req, res);
             return res.status(401).json({ error: 'Invalid or expired token', code: 'SESSION_EXPIRED' });
+        }
+
+        // rv-1 N-2: enroll+jwt / agent_token / assumed_role トークンの混同を構造的に遮断
+        if (
+            decoded.type === 'agent_token'
+            || decoded.typ === 'agent_token'
+            || decoded.typ === 'enroll+jwt'
+            || decoded.aud === sessionService.JWT_ENROLL_AUDIENCE
+            || decoded.scope === 'passkey_enroll_only'
+            || decoded.token_type === 'assumed_role'
+        ) {
+            clearSessionCookie(req, res);
+            return res.status(401).json({ error: 'Invalid session token type', code: 'INVALID_TOKEN_TYPE' });
+        }
+        if (decoded.typ === 'at+jwt' || decoded.family_id) {
+            if (
+                decoded.iss !== sessionService.JWT_ISSUER
+                || decoded.aud !== sessionService.JWT_ACCESS_AUDIENCE
+                || decoded.scope !== 'standard'
+            ) {
+                clearSessionCookie(req, res);
+                return res.status(401).json({ error: 'Invalid access token claims', code: 'INVALID_TOKEN_CLAIMS' });
+            }
         }
 
         // ZTA動的コンテキスト検証 (セッションハイジャック・タイムアウト防止)
@@ -1490,9 +1812,9 @@ app.get('/api/auth/me', (req, res) => {
             if (decoded && decoded.id) {
                 db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [decoded.id]);
             }
-            auditDb.logEvent({
-                userId: decoded.id,
-                userEmail: decoded.email,
+            safeAuditLog({
+                userId: decoded.id || null,
+                userEmail: decoded.email || null,
                 eventType: 'session_hijacking_detected',
                 action: `${req.method} ${req.originalUrl}`,
                 status: 'blocked',
@@ -1510,82 +1832,103 @@ app.get('/api/auth/me', (req, res) => {
             return res.status(401).json({ error: 'Session context mismatch. Security policy requires re-authentication.', code: 'SESSION_EXPIRED' });
         }
 
-        db.get("SELECT * FROM users WHERE id = ?", [decoded.id], async (dbErr, user) => {
+        const lookupByUuid = Boolean(!decoded.id && (decoded.user_id || decoded.sub));
+        const userSql = lookupByUuid ? "SELECT * FROM users WHERE user_uuid = ?" : "SELECT * FROM users WHERE id = ?";
+        const userParam = lookupByUuid ? (decoded.user_id || decoded.sub) : decoded.id;
+
+        db.get(userSql, [userParam], async (dbErr, user) => {
             if (!dbErr && user) {
+                const isVerifiedPasskeyFamily = Boolean(decoded.family_id && decoded.auth_method === 'webauthn_passkey');
+                const tenantId = user.tenant_id || decoded.tenant_id || db.DEFAULT_TENANT_ID;
+                let isSoftLocked = false;
+                let lockCount = 0;
                 const maxLockCount = await getSessionLockMaxCount();
-                const hardLogoutTimeoutMs = maxLockCount * SESSION_IDLE_TIMEOUT_MS;
 
-                // ZTA セッション完全終了判定 (明示的ログアウト済 or 強制ログアウト済)
-                if (!user.last_active_at) {
-                    clearSessionCookie(req, res);
-                    return res.status(401).json({
-                        error: 'Session has been terminated. Please sign in again.',
-                        code: 'SESSION_EXPIRED'
-                    });
-                }
+                if (isVerifiedPasskeyFamily) {
+                    const famCheck = await sessionService.verifySessionFamilyActive(
+                        tenantId,
+                        decoded.family_id,
+                        user.user_uuid || decoded.user_id || decoded.sub
+                    );
+                    if (!famCheck || !famCheck.active) {
+                        clearSessionCookie(req, res);
+                        return res.status(401).json({ error: 'Session family revoked or expired.', code: 'SESSION_REVOKED' });
+                    }
+                } else {
+                    const hardLogoutTimeoutMs = maxLockCount * SESSION_IDLE_TIMEOUT_MS;
 
-                const lastActiveMs = new Date(user.last_active_at).getTime();
-                const idleMs = Date.now() - lastActiveMs;
+                    // ZTA セッション完全終了判定 (明示的ログアウト済 or 強制ログアウト済)
+                    if (!user.last_active_at) {
+                        clearSessionCookie(req, res);
+                        return res.status(401).json({
+                            error: 'Session has been terminated. Please sign in again.',
+                            code: 'SESSION_EXPIRED'
+                        });
+                    }
 
-                // 30分 × maxLockCount 回（デフォルト6回＝3時間）を超過した場合は完全強制ログアウト
-                if (isNaN(lastActiveMs) || idleMs >= hardLogoutTimeoutMs) {
-                    db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [user.id]);
-                    auditDb.logEvent({
-                        userId: user.id,
-                        userEmail: user.email,
-                        eventType: 'session_timeout',
-                        action: `ZTA Forced Logout (${maxLockCount} Idle Cycles Exceeded - /api/auth/me)`,
-                        status: 'blocked',
-                        req: req,
-                        details: {
-                            reason: 'max_lock_cycles_exceeded',
-                            lastActiveAt: user.last_active_at,
-                            idleMinutes: Math.round(idleMs / 60000),
-                            maxLockCount,
-                            idleTimeoutMinutesPerCycle: SESSION_IDLE_TIMEOUT_MS / 60000
-                        }
-                    });
-                    clearSessionCookie(req, res);
-                    return res.status(401).json({
-                        error: 'Session idle timeout exceeded maximum lock cycles. Please sign in again.',
-                        code: 'SESSION_EXPIRED'
-                    });
-                }
+                    const lastActiveMs = new Date(user.last_active_at).getTime();
+                    const idleMs = Date.now() - lastActiveMs;
 
-                // 30分以上（かつ最大回数未満）無操作、または既にソフトロック(Offline)状態の場合はソフトロック状態を維持
-                const isSoftLocked = idleMs >= SESSION_IDLE_TIMEOUT_MS || (user.status_text || '').toLowerCase() === 'offline';
-                const lockCount = isSoftLocked
-                    ? Math.min(maxLockCount, Math.max(1, Math.floor(idleMs / SESSION_IDLE_TIMEOUT_MS) || 1))
-                    : 0;
-
-                if (isSoftLocked) {
-                    if ((user.status_text || '').toLowerCase() !== 'offline') {
-                        user.status_text = 'Offline';
-                        db.run("UPDATE users SET status_text = 'Offline' WHERE id = ?", [user.id]);
-                        auditDb.logEvent({
+                    // 30分 × maxLockCount 回（デフォルト6回＝3時間）を超過した場合は完全強制ログアウト
+                    if (isNaN(lastActiveMs) || idleMs >= hardLogoutTimeoutMs) {
+                        db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [user.id]);
+                        safeAuditLog({
                             userId: user.id,
                             userEmail: user.email,
                             eventType: 'session_timeout',
-                            action: `ZTA Session Soft Lock (Cycle ${lockCount}/${maxLockCount} - /api/auth/me)`,
-                            status: 'success',
+                            action: `ZTA Forced Logout (${maxLockCount} Idle Cycles Exceeded - /api/auth/me)`,
+                            status: 'blocked',
                             req: req,
                             details: {
-                                reason: 'server_soft_lock',
-                                lockCount,
-                                maxLockCount,
+                                reason: 'max_lock_cycles_exceeded',
                                 lastActiveAt: user.last_active_at,
-                                idleMinutes: Math.round(idleMs / 60000)
+                                idleMinutes: Math.round(idleMs / 60000),
+                                maxLockCount,
+                                idleTimeoutMinutesPerCycle: SESSION_IDLE_TIMEOUT_MS / 60000
                             }
                         });
+                        clearSessionCookie(req, res);
+                        return res.status(401).json({
+                            error: 'Session idle timeout exceeded maximum lock cycles. Please sign in again.',
+                            code: 'SESSION_EXPIRED'
+                        });
                     }
-                } else if (req.query.active === '1') {
-                    // ソフトロック中でない通常時のみ、ユーザーの実操作があった場合に last_active_at を更新する
-                    const nowIso = new Date().toISOString();
-                    user.last_active_at = nowIso;
-                    db.run("UPDATE users SET last_active_at = ? WHERE id = ?", [nowIso, user.id]);
+
+                    // 30分以上（かつ最大回数未満）無操作、または既にソフトロック(Offline)状態の場合はソフトロック状態を維持
+                    isSoftLocked = idleMs >= SESSION_IDLE_TIMEOUT_MS || (user.status_text || '').toLowerCase() === 'offline';
+                    lockCount = isSoftLocked
+                        ? Math.min(maxLockCount, Math.max(1, Math.floor(idleMs / SESSION_IDLE_TIMEOUT_MS) || 1))
+                        : 0;
+
+                    if (isSoftLocked) {
+                        if ((user.status_text || '').toLowerCase() !== 'offline') {
+                            user.status_text = 'Offline';
+                            db.run("UPDATE users SET status_text = 'Offline' WHERE id = ?", [user.id]);
+                            safeAuditLog({
+                                userId: user.id,
+                                userEmail: user.email,
+                                eventType: 'session_timeout',
+                                action: `ZTA Session Soft Lock (Cycle ${lockCount}/${maxLockCount} - /api/auth/me)`,
+                                status: 'success',
+                                req: req,
+                                details: {
+                                    reason: 'server_soft_lock',
+                                    lockCount,
+                                    maxLockCount,
+                                    lastActiveAt: user.last_active_at,
+                                    idleMinutes: Math.round(idleMs / 60000)
+                                }
+                            });
+                        }
+                    } else if (req.query.active === '1') {
+                        // ソフトロック中でない通常時のみ、ユーザーの実操作があった場合に last_active_at を更新する
+                        const nowIso = new Date().toISOString();
+                        user.last_active_at = nowIso;
+                        db.run("UPDATE users SET last_active_at = ? WHERE id = ?", [nowIso, user.id]);
+                    }
                 }
 
-                // Fetch fresh RBAC policies to act as a dynamic PEP
+                // Fetch fresh RBAC policies to act as a dynamic PEP (Zero Standing Privileges: always base_role = 'user')
                 let rbacPolicies = {};
                 try {
                     const rbacJson = await db.getSetting('RBAC_POLICIES');
@@ -1595,7 +1938,7 @@ app.get('/api/auth/me', (req, res) => {
                 }
                 rbacPolicies = ztaPdpService.hydrateAllPolicies(rbacPolicies);
 
-                const roles = (user.role || 'user').split(',').map(r => r.trim());
+                const roles = ['user'];
                 let allowed_widgets_set = new Set();
                 let allowed_actions_set = new Set();
                 let allowed_models_set = new Set();
@@ -1616,32 +1959,29 @@ app.get('/api/auth/me', (req, res) => {
                 // Enforce Universal Default Widgets for profile management
                 ['app:settings'].forEach(w => allowed_widgets_set.add(w));
 
-                const isAdmin = roles.includes('admin');
-                user.allowed_widgets = (isAdmin || allowed_widgets_set.has('*')) ? ['*'] : Array.from(allowed_widgets_set);
-                user.allowed_actions = (isAdmin || allowed_actions_set.has('*')) ? ['*'] : Array.from(allowed_actions_set);
-                user.allowed_models = (isAdmin || hasWildcardModels) ? ['*'] : Array.from(allowed_models_set);
-                user.allowed_pods = (isAdmin || allowed_pods_set.has('*')) ? ['*'] : Array.from(allowed_pods_set);
+                user.base_role = 'user';
+                user.role = 'user';
+                user.allowed_widgets = allowed_widgets_set.has('*') ? ['*'] : Array.from(allowed_widgets_set);
+                user.allowed_actions = Array.from(allowed_actions_set).filter(a => a !== '*');
+                user.allowed_models = hasWildcardModels ? ['*'] : Array.from(allowed_models_set);
+                user.allowed_pods = Array.from(allowed_pods_set).filter(p => p !== '*');
 
                 // Evaluate 3D ZTA PDP widget permission levels (none | read | execute | manage) and pod scopes
                 const hydratedPdp = ztaPdpService.hydrateAllPolicies(rbacPolicies);
                 const widgetLevels = {};
                 const podScopes = {};
                 for (const w of pluginManager.WIDGET_CATALOG) {
-                    if (isAdmin) {
-                        widgetLevels[w.id] = 'manage';
-                    } else {
-                        let bestRank = 0;
-                        let bestLevel = 'none';
-                        for (const r of roles) {
-                            const lvl = hydratedPdp[r]?.v2_matrix?.[w.id]?.level || 'none';
-                            const rnk = ztaPdpService.LEVEL_RANK[lvl] || 0;
-                            if (rnk > bestRank) {
-                                bestRank = rnk;
-                                bestLevel = lvl;
-                            }
+                    let bestRank = 0;
+                    let bestLevel = 'none';
+                    for (const r of roles) {
+                        const lvl = hydratedPdp[r]?.v2_matrix?.[w.id]?.level || 'none';
+                        const rnk = ztaPdpService.LEVEL_RANK[lvl] || 0;
+                        if (rnk > bestRank) {
+                            bestRank = rnk;
+                            bestLevel = lvl;
                         }
-                        widgetLevels[w.id] = bestLevel;
                     }
+                    widgetLevels[w.id] = bestLevel;
                 }
                 for (const r of roles) {
                     const pScopes = hydratedPdp[r]?.pod_scopes || {};
@@ -1654,36 +1994,48 @@ app.get('/api/auth/me', (req, res) => {
                     }
                 }
                 user.widget_levels = widgetLevels;
-                user.pod_scopes = isAdmin ? { '*': 'write' } : podScopes;
+                user.pod_scopes = podScopes;
 
-                // Re-issue JWT to ensure subsequent API calls (PEP) succeed with fresh permissions
-                const newToken = jwt.sign(
-                    { 
-                        id: user.id, 
-                        googleId: user.google_id, 
-                        email: user.email, 
-                        name: user.name, 
-                        role: user.role, 
-                        allowed_widgets: user.allowed_widgets, 
-                        allowed_actions: user.allowed_actions, 
-                        allowed_models: user.allowed_models,
-                        allowed_pods: user.allowed_pods,
-                        ip_hash: hashes.ipHash,
-                        ua_hash: hashes.uaHash
-                    },
-                    process.env.JWT_SECRET || 'secret',
-                    { expiresIn: '7d' }
-                );
-                const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-                res.cookie('token', newToken, {
-                    httpOnly: true,
-                    secure: isHttps,
-                    sameSite: 'lax',
-                    maxAge: 7 * 24 * 60 * 60 * 1000
-                });
+                // Re-issue legacy cookie ONLY for non-passkey legacy sessions (ZSP: always role='user', no '*')
+                if (!isVerifiedPasskeyFamily) {
+                    const newToken = jwt.sign(
+                        { 
+                            id: user.id, 
+                            googleId: user.google_id, 
+                            email: user.email, 
+                            name: user.name, 
+                            role: 'user',
+                            base_role: 'user',
+                            allowed_widgets: user.allowed_widgets, 
+                            allowed_actions: user.allowed_actions, 
+                            allowed_models: user.allowed_models,
+                            allowed_pods: user.allowed_pods,
+                            ip_hash: hashes.ipHash,
+                            ua_hash: hashes.uaHash
+                        },
+                        sessionService.getJwtSecret(),
+                        { algorithm: 'HS256', expiresIn: '7d' }
+                    );
+                    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+                    res.cookie('token', newToken, {
+                        httpOnly: true,
+                        secure: isHttps,
+                        sameSite: 'lax',
+                        maxAge: 7 * 24 * 60 * 60 * 1000
+                    });
+                }
+
+                // R2-S5: 生 OAuth トークン等の機密フィールドをブラウザへ返却しない
+                const {
+                    access_token: _omitAccessToken,
+                    refresh_token: _omitRefreshToken,
+                    token_expires_at: _omitTokenExp,
+                    password_hash: _omitPwHash,
+                    ...safeUser
+                } = user;
 
                 res.json({
-                    user,
+                    user: safeUser,
                     sessionLocked: isSoftLocked,
                     lockCount,
                     maxLockCount,
@@ -1697,74 +2049,28 @@ app.get('/api/auth/me', (req, res) => {
     });
 });
 
-// Auth: Logout (Manual Logout & ZTA Session Idle Timeout)
-app.post('/api/auth/logout', (req, res) => {
-    const token = req.cookies.token;
-    const body = req.body || {};
-    const isSessionTimeout = body.reason === 'session_timeout';
-
-    const finishLogout = () => {
-        clearSessionCookie(req, res);
-        res.json({ message: isSessionTimeout ? 'Session timed out' : 'Logged out' });
-    };
-
-    if (!token) {
-        return finishLogout();
-    }
-
-    jwt.verify(token, process.env.JWT_SECRET || 'secret', (err, decoded) => {
-        const payload = (!err && decoded) ? decoded : jwt.decode(token);
-        if (payload && payload.id) {
-            // もし別ブラウザの古い未リロードタブから旧式の30分自動ログアウト(lockCycles未指定)が送信された場合、
-            // 規定回数(maxLockCount)に達していなければ last_active_at を消去せずソフトロックとして保護する
-            if (isSessionTimeout && !body.lockCycles) {
-                db.get("SELECT id, email, last_active_at FROM users WHERE id = ?", [payload.id], async (uErr, uRow) => {
-                    const maxLockCount = await getSessionLockMaxCount();
-                    const hardLogoutMs = maxLockCount * SESSION_IDLE_TIMEOUT_MS;
-                    const lastMs = uRow?.last_active_at ? new Date(uRow.last_active_at).getTime() : 0;
-                    if (uRow && lastMs && (Date.now() - lastMs < hardLogoutMs)) {
-                        clearSessionCookie(req, res);
-                        return res.json({ message: 'Legacy tab session cleared without terminating active account state' });
-                    }
-                    db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [payload.id], () => {
-                        finishLogout();
-                    });
-                });
-                return;
-            }
-
-            db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [payload.id], () => {
-                auditDb.logEvent({
-                    userId: payload.id,
-                    userEmail: payload.email,
-                    eventType: isSessionTimeout ? 'session_timeout' : 'logout',
-                    action: isSessionTimeout ? 'ZTA Session Idle Timeout (Auto Logout)' : 'Logout',
-                    status: 'success',
-                    req: req,
-                    details: isSessionTimeout ? {
-                        reason: 'client_idle_timeout',
-                        idleMinutes: body.idleMinutes || (SESSION_IDLE_TIMEOUT_MS / 60000),
-                        lockCycles: body.lockCycles || null,
-                        trigger: body.trigger || 'ui_idle_monitor',
-                        message: body.message || 'Session terminated due to inactivity under ZTA policy'
-                    } : null
-                });
-                finishLogout();
-            });
-        } else {
-            finishLogout();
-        }
-    });
-});
+// M-04: POST /api/auth/logout は passkeyAuth.cjs へ一本化（シャドーイングしていた旧ハンドラを撤去）
 
 // Middleware that validates JWT & ZTA context and allows Soft-Locked sessions (for Lock/Unlock/Passkey endpoints)
 function requireAuthAllowLocked(req, res, next) {
-    const token = req.cookies.token;
+    const cookies = sessionService.extractCookiesFromRequest(req);
+    const token = cookies.accessToken || (req.cookies && req.cookies.token) || (cookies.raw && cookies.raw.token) || null;
     if (!token) return res.status(401).json({ error: 'Not authenticated', code: 'SESSION_EXPIRED' });
-    jwt.verify(token, process.env.JWT_SECRET || 'secret', (err, decoded) => {
+    jwt.verify(token, sessionService.getJwtSecret(), { algorithms: ['HS256'] }, (err, decoded) => {
         if (err) {
             clearSessionCookie(req, res);
             return res.status(401).json({ error: 'Invalid or expired token', code: 'SESSION_EXPIRED' });
+        }
+        if (
+            decoded.type === 'agent_token'
+            || decoded.typ === 'agent_token'
+            || decoded.typ === 'enroll+jwt'
+            || decoded.aud === sessionService.JWT_ENROLL_AUDIENCE
+            || decoded.scope === 'passkey_enroll_only'
+            || decoded.token_type === 'assumed_role'
+        ) {
+            clearSessionCookie(req, res);
+            return res.status(401).json({ error: 'Invalid session token type', code: 'INVALID_TOKEN_TYPE' });
         }
         const hashes = getContextHashes(req);
         const isContextValid = !decoded.ip_hash || (decoded.ip_hash === hashes.ipHash && decoded.ua_hash === hashes.uaHash);
@@ -1772,20 +2078,29 @@ function requireAuthAllowLocked(req, res, next) {
             clearSessionCookie(req, res);
             return res.status(401).json({ error: 'Session context mismatch', code: 'SESSION_EXPIRED' });
         }
-        db.get("SELECT * FROM users WHERE id = ?", [decoded.id], async (dbErr, row) => {
-            if (dbErr || !row || !row.last_active_at) {
+        const lookupByUuid = Boolean(!decoded.id && (decoded.user_id || decoded.sub));
+        const userSql = lookupByUuid ? "SELECT * FROM users WHERE user_uuid = ?" : "SELECT * FROM users WHERE id = ?";
+        const userParam = lookupByUuid ? (decoded.user_id || decoded.sub) : decoded.id;
+        db.get(userSql, [userParam], async (dbErr, row) => {
+            if (dbErr || !row) {
                 clearSessionCookie(req, res);
                 return res.status(401).json({ error: 'Session expired. Please sign in again.', code: 'SESSION_EXPIRED' });
             }
             const maxLockCount = await getSessionLockMaxCount();
-            const hardLogoutTimeoutMs = maxLockCount * SESSION_IDLE_TIMEOUT_MS;
-            const lastActiveMs = new Date(row.last_active_at).getTime();
-            if (isNaN(lastActiveMs) || (Date.now() - lastActiveMs >= hardLogoutTimeoutMs)) {
-                db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [decoded.id]);
-                clearSessionCookie(req, res);
-                return res.status(401).json({ error: 'Maximum session lock duration exceeded. Please sign in again.', code: 'SESSION_EXPIRED' });
+            if (!(decoded.family_id && decoded.auth_method === 'webauthn_passkey')) {
+                if (!row.last_active_at) {
+                    clearSessionCookie(req, res);
+                    return res.status(401).json({ error: 'Session expired. Please sign in again.', code: 'SESSION_EXPIRED' });
+                }
+                const hardLogoutTimeoutMs = maxLockCount * SESSION_IDLE_TIMEOUT_MS;
+                const lastActiveMs = new Date(row.last_active_at).getTime();
+                if (isNaN(lastActiveMs) || (Date.now() - lastActiveMs >= hardLogoutTimeoutMs)) {
+                    db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [row.id]);
+                    clearSessionCookie(req, res);
+                    return res.status(401).json({ error: 'Maximum session lock duration exceeded. Please sign in again.', code: 'SESSION_EXPIRED' });
+                }
             }
-            req.user = decoded;
+            req.user = { ...decoded, base_role: 'user', role: 'user' };
             req.userRow = row;
             req.maxLockCount = maxLockCount;
             next();
@@ -1804,7 +2119,7 @@ app.post('/api/auth/session-lock', requireAuthAllowLocked, (req, res) => {
 
     if (computedCycle >= maxLockCount) {
         db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [userRow.id], () => {
-            auditDb.logEvent({
+            safeAuditLog({
                 userId: userRow.id,
                 userEmail: userRow.email,
                 eventType: 'session_timeout',
@@ -1832,7 +2147,7 @@ app.post('/api/auth/session-lock', requireAuthAllowLocked, (req, res) => {
     // Keep last_active_at intact so total idle time continues to accumulate across 30m cycles,
     // and transition Virtual Office presence to Offline.
     db.run("UPDATE users SET status_text = 'Offline' WHERE id = ?", [userRow.id], () => {
-        auditDb.logEvent({
+        safeAuditLog({
             userId: userRow.id,
             userEmail: userRow.email,
             eventType: 'session_timeout',
@@ -1847,7 +2162,8 @@ app.post('/api/auth/session-lock', requireAuthAllowLocked, (req, res) => {
                 lastActiveAt: userRow.last_active_at
             }
         });
-        db.all("SELECT id, device_name, created_at, last_used_at FROM user_passkeys WHERE user_id = ?", [userRow.id], (pkErr, pks) => {
+        const targetUuid = userRow.user_uuid || String(userRow.id);
+        db.all("SELECT credential_id_hash FROM passkey_credentials WHERE user_id = ? AND status = 'ACTIVE'", [targetUuid], (pkErr, pks) => {
             res.json({
                 locked: true,
                 lockCount: computedCycle,
@@ -1859,7 +2175,7 @@ app.post('/api/auth/session-lock', requireAuthAllowLocked, (req, res) => {
     });
 });
 
-// Helper to build unlocked user payload with RBAC permissions
+// Helper to build unlocked user payload with RBAC permissions (rv-2 N-9: Zero Standing Privileges — never mint '*' / admin from users.role)
 async function buildUnlockedUserPayload(userRow) {
     let rbacPolicies;
     try {
@@ -1867,7 +2183,7 @@ async function buildUnlockedUserPayload(userRow) {
     } catch (e) {
         rbacPolicies = {};
     }
-    const roles = (userRow.role || 'user').split(',').map(r => r.trim());
+    const roles = ['user'];
     const allowed_widgets_set = new Set();
     const allowed_actions_set = new Set();
     const allowed_pods_set = new Set();
@@ -1884,22 +2200,41 @@ async function buildUnlockedUserPayload(userRow) {
         });
     });
     ['app:settings'].forEach(w => allowed_widgets_set.add(w));
-    const isAdmin = roles.includes('admin');
     return {
         ...userRow,
-        allowed_widgets: (isAdmin || allowed_widgets_set.has('*')) ? ['*'] : Array.from(allowed_widgets_set),
-        allowed_actions: (isAdmin || allowed_actions_set.has('*')) ? ['*'] : Array.from(allowed_actions_set),
-        allowed_models: (isAdmin || hasWildcardModels) ? ['*'] : Array.from(allowed_models_set),
-        allowed_pods: (isAdmin || allowed_pods_set.has('*')) ? ['*'] : Array.from(allowed_pods_set)
+        role: 'user',
+        base_role: 'user',
+        allowed_widgets: allowed_widgets_set.has('*') ? ['*'] : Array.from(allowed_widgets_set),
+        allowed_actions: Array.from(allowed_actions_set).filter(a => a !== '*'),
+        allowed_models: hasWildcardModels ? ['*'] : Array.from(allowed_models_set),
+        allowed_pods: Array.from(allowed_pods_set).filter(p => p !== '*')
     };
 }
 
-// Auth: Unlock Soft-Locked Session via in-UI Google Re-authentication
+// Auth: Unlock Soft-Locked Session via in-UI Google Re-authentication (M-01: enforceAllowedAuthMethod gate + rv-2 N-9 ZSP)
 app.post('/api/auth/unlock-google', requireAuthAllowLocked, async (req, res) => {
     const { code } = req.body || {};
     if (!code) return res.status(400).json({ error: 'Authorization code is required' });
 
     try {
+        try {
+            const authMethodCheck = await assertGoogleOAuthAllowed(req.userRow?.tenant_id || db.DEFAULT_TENANT_ID);
+            if (!authMethodCheck || !authMethodCheck.allowed) {
+                return res.status(403).json({
+                    error: authMethodCheck?.message || 'テナントポリシーにより Google 再認証によるロック解除は無効化されています。パスキーで再認証してください。',
+                    code: authMethodCheck?.code || 'AUTH_METHOD_FORBIDDEN'
+                });
+            }
+        } catch (policyErr) {
+            if (policyErr && policyErr.statusCode === 403) {
+                return res.status(403).json({
+                    error: policyErr.message || 'テナントポリシーにより Google 再認証によるロック解除は無効化されています。パスキーで再認証してください。',
+                    code: policyErr.code || 'AUTH_METHOD_FORBIDDEN'
+                });
+            }
+            throw policyErr;
+        }
+
         const oAuth2Client = await getOAuthClient();
         if (!oAuth2Client) {
             return res.status(500).json({ error: 'Server OAuth configuration missing' });
@@ -1919,7 +2254,7 @@ app.post('/api/auth/unlock-google', requireAuthAllowLocked, async (req, res) => 
             (userRow.email && email && userRow.email.toLowerCase() === email.toLowerCase());
 
         if (!isSameUser) {
-            auditDb.logEvent({
+            safeAuditLog({
                 userId: userRow.id,
                 userEmail: userRow.email,
                 eventType: 'login_failed',
@@ -1948,7 +2283,8 @@ app.post('/api/auth/unlock-google', requireAuthAllowLocked, async (req, res) => 
                     googleId: userRow.google_id,
                     email: userRow.email,
                     name: userRow.name,
-                    role: userRow.role,
+                    role: 'user',
+                    base_role: 'user',
                     allowed_widgets: updatedUser.allowed_widgets,
                     allowed_actions: updatedUser.allowed_actions,
                     allowed_models: updatedUser.allowed_models,
@@ -1956,12 +2292,12 @@ app.post('/api/auth/unlock-google', requireAuthAllowLocked, async (req, res) => 
                     ip_hash: hashes.ipHash,
                     ua_hash: hashes.uaHash
                 },
-                process.env.JWT_SECRET || 'secret',
-                { expiresIn: '7d' }
+                sessionService.getJwtSecret(),
+                { algorithm: 'HS256', expiresIn: '7d' }
             );
             res.cookie('token', sessionToken, getSessionCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
 
-            auditDb.logEvent({
+            safeAuditLog({
                 userId: userRow.id,
                 userEmail: userRow.email,
                 eventType: 'login_success',
@@ -1980,391 +2316,23 @@ app.post('/api/auth/unlock-google', requireAuthAllowLocked, async (req, res) => 
 });
 
 // ==========================================
-// Auth: WebAuthn Passkey Endpoints (ZTA Re-authentication & Registration)
+// ZTA Security Core Routers (Chapters 5, 6, 7)
+// - Passkey Auth, Refresh Rotation, Recovery & Tenant Policy (routes/passkeyAuth.cjs)
+// - IAM & Change Role (AssumeRole / Revoke) (routes/iamChangeRole.cjs)
+// - PDP Multi-layer Governance & JIT Leases (routes/pdpGovernance.cjs)
+// - Tamper-Evident WORM Audit API (routes/audit.cjs)
 // ==========================================
-
-// List registered passkeys for current user
-app.get('/api/auth/passkey/list', requireAuthAllowLocked, (req, res) => {
-    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-    const rpId = getRpId(req);
-    const userIdBase64Url = Buffer.from(String(req.userRow.id), 'utf8').toString('base64url');
-    db.all(
-        "SELECT id, credential_id, device_name, transports, created_at, last_used_at FROM user_passkeys WHERE user_id = ? ORDER BY created_at DESC",
-        [req.userRow.id],
-        (err, rows) => {
-            if (err) return res.status(500).json({ error: err.message });
-            res.json({
-                passkeys: rows || [],
-                rpId,
-                userId: userIdBase64Url
-            });
-        }
-    );
-});
-
-// Rename a passkey
-app.put('/api/auth/passkey/:id', requireAuth, (req, res) => {
-    const passkeyId = req.params.id;
-    const label = String((req.body && req.body.deviceName) || '').trim().slice(0, 80);
-    if (!label) {
-        return res.status(400).json({ error: 'パスキーの名称を入力してください。' });
-    }
-    db.run(
-        "UPDATE user_passkeys SET device_name = ? WHERE id = ? AND user_id = ?",
-        [label, passkeyId, req.user.id],
-        function(err) {
-            if (err) return res.status(500).json({ error: err.message });
-            res.json({ success: true, id: Number(passkeyId), device_name: label });
-        }
-    );
-});
-
-// Delete a passkey
-app.delete('/api/auth/passkey/:id', requireAuth, (req, res) => {
-    const passkeyId = req.params.id;
-    db.run("DELETE FROM user_passkeys WHERE id = ? AND user_id = ?", [passkeyId, req.user.id], function(err) {
-        if (err) return res.status(500).json({ error: err.message });
-        res.json({ success: true });
-    });
-});
-
-// Generate WebAuthn registration options (PublicKeyCredentialCreationOptions)
-app.post('/api/auth/passkey/register/options', requireAuthAllowLocked, (req, res) => {
-    const userRow = req.userRow;
-    const rpId = getRpId(req);
-    const challenge = crypto.randomBytes(32).toString('base64url');
-    saveWebauthnChallenge(userRow.id, challenge, 'create');
-
-    db.all("SELECT credential_id, transports FROM user_passkeys WHERE user_id = ?", [userRow.id], (err, existingRows) => {
-        if (err) return res.status(500).json({ error: err.message });
-
-        const excludeCredentials = (existingRows || []).map(row => {
-            let transports = ['internal', 'hybrid'];
-            try {
-                if (row.transports) transports = JSON.parse(row.transports);
-            } catch (_) {}
-            return {
-                id: row.credential_id,
-                type: 'public-key',
-                transports
-            };
-        });
-
-        const userIdBase64Url = Buffer.from(String(userRow.id), 'utf8').toString('base64url');
-        res.json({
-            rp: {
-                name: 'Multi Agent System (ZTA)',
-                id: rpId
-            },
-            user: {
-                id: userIdBase64Url,
-                name: userRow.email || `user-${userRow.id}`,
-                displayName: userRow.display_name || userRow.name || userRow.email || `User ${userRow.id}`
-            },
-            challenge,
-            pubKeyCredParams: [
-                { type: 'public-key', alg: -7 },   // ES256
-                { type: 'public-key', alg: -257 }  // RS256
-            ],
-            timeout: 120000,
-            excludeCredentials,
-            authenticatorSelection: {
-                authenticatorAttachment: 'platform',
-                residentKey: 'required',
-                requireResidentKey: true,
-                userVerification: 'required'
-            },
-            attestation: 'none'
-        });
-    });
-});
-
-// Verify WebAuthn registration response and store SPKI public key
-app.post('/api/auth/passkey/register/verify', requireAuthAllowLocked, async (req, res) => {
-    const userRow = req.userRow;
-    const { credential, publicKeySpki, publicKeyAlg, deviceName } = req.body || {};
-    if (!credential || !credential.id || !credential.response || !publicKeySpki) {
-        return res.status(400).json({ error: 'Invalid passkey registration payload' });
-    }
-
-    const expectedChallenge = consumeWebauthnChallenge(userRow.id, 'create');
-    if (!expectedChallenge) {
-        return res.status(400).json({ error: 'Registration challenge expired or not found. Please try again.' });
-    }
-
-    try {
-        const clientDataBuf = Buffer.from(credential.response.clientDataJSON, 'base64url');
-        const clientData = JSON.parse(clientDataBuf.toString('utf8'));
-
-        if (clientData.type !== 'webauthn.create') {
-            return res.status(400).json({ error: 'Invalid clientData.type' });
-        }
-        if (clientData.challenge !== expectedChallenge) {
-            return res.status(400).json({ error: 'Challenge mismatch' });
-        }
-        const expectedOrigins = getExpectedOrigins(req);
-        if (!expectedOrigins.includes(clientData.origin)) {
-            return res.status(400).json({ error: `Origin mismatch: ${clientData.origin}` });
-        }
-
-        // Verify RP ID hash and User Present (UP) flag in authenticatorData if provided
-        let signCount = 0;
-        if (credential.response.authenticatorData) {
-            const authDataBuf = Buffer.from(credential.response.authenticatorData, 'base64url');
-            if (authDataBuf.length < 37) {
-                return res.status(400).json({ error: 'Invalid authenticatorData length' });
-            }
-            const rpIdHash = authDataBuf.subarray(0, 32);
-            const expectedRpIdHash = crypto.createHash('sha256').update(getRpId(req)).digest();
-            if (!rpIdHash.equals(expectedRpIdHash)) {
-                return res.status(400).json({ error: 'RP ID hash mismatch' });
-            }
-            const flags = authDataBuf[32];
-            const userPresent = (flags & 0x01) !== 0;
-            if (!userPresent) {
-                return res.status(400).json({ error: 'User Present (UP) flag is required' });
-            }
-            signCount = authDataBuf.readUInt32BE(33);
-        }
-
-        // Validate that publicKeySpki is a valid SPKI key parseable by Node crypto
-        const spkiBuf = Buffer.from(publicKeySpki, 'base64url');
-        crypto.createPublicKey({ key: spkiBuf, format: 'der', type: 'spki' });
-
-        const transports = JSON.stringify(credential.response.transports || ['internal']);
-        const label = (deviceName || 'Mac / Platform Passkey').slice(0, 80);
-
-        db.run(
-            `INSERT INTO user_passkeys (user_id, credential_id, public_key, algorithm, sign_count, transports, device_name)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(credential_id) DO UPDATE SET
-                 user_id = excluded.user_id,
-                 public_key = excluded.public_key,
-                 algorithm = excluded.algorithm,
-                 sign_count = excluded.sign_count,
-                 transports = excluded.transports,
-                 device_name = excluded.device_name,
-                 created_at = CURRENT_TIMESTAMP`,
-            [userRow.id, credential.id, publicKeySpki, Number(publicKeyAlg) || -7, signCount, transports, label],
-            async function(dbErr) {
-                if (dbErr) {
-                    console.error('[Passkey Register DB Error]:', dbErr);
-                    return res.status(500).json({ error: 'Failed to store passkey credential' });
-                }
-
-                // If session was locked when registering, also unlock it immediately
-                const nowIso = new Date().toISOString();
-                const onlineStatus = getDefaultOnlineStatusText(userRow);
-                db.run("UPDATE users SET status_text = ?, last_active_at = ? WHERE id = ?", [onlineStatus, nowIso, userRow.id], async () => {
-                    auditDb.logEvent({
-                        userId: userRow.id,
-                        userEmail: userRow.email,
-                        eventType: 'passkey_registered',
-                        action: `ZTA Passkey Registered (${label})`,
-                        status: 'success',
-                        req: req,
-                        details: { credentialId: credential.id, deviceName: label }
-                    });
-                    const updatedUser = await buildUnlockedUserPayload({
-                        ...userRow,
-                        status_text: onlineStatus,
-                        last_active_at: nowIso
-                    });
-                    db.all(
-                        "SELECT id, credential_id, device_name, transports, created_at, last_used_at FROM user_passkeys WHERE user_id = ? ORDER BY created_at DESC",
-                        [userRow.id],
-                        (listErr, passkeyRows) => {
-                            res.json({
-                                success: true,
-                                user: updatedUser,
-                                passkeys: (!listErr && passkeyRows) ? passkeyRows : []
-                            });
-                        }
-                    );
-                });
-            }
-        );
-    } catch (verifyErr) {
-        console.error('[Passkey Register Verify Error]:', verifyErr);
-        return res.status(400).json({ error: 'Passkey verification failed: ' + verifyErr.message });
-    }
-});
-
-// Generate WebAuthn assertion options for re-authentication (allowCredentials strictly scoped to signed-in user)
-app.post('/api/auth/passkey/reauth/options', requireAuthAllowLocked, (req, res) => {
-    const userRow = req.userRow;
-    const rpId = getRpId(req);
-
-    db.all("SELECT credential_id, transports FROM user_passkeys WHERE user_id = ?", [userRow.id], (err, rows) => {
-        if (err) return res.status(500).json({ error: err.message });
-        if (!rows || rows.length === 0) {
-            return res.status(404).json({
-                error: 'このアカウントにはまだパスキーが登録されていません。',
-                code: 'NO_PASSKEYS_REGISTERED'
-            });
-        }
-
-        const challenge = crypto.randomBytes(32).toString('base64url');
-        saveWebauthnChallenge(userRow.id, challenge, 'get');
-
-        const allowCredentials = rows.map(row => {
-            let transports = ['internal', 'hybrid'];
-            try {
-                if (row.transports) transports = JSON.parse(row.transports);
-            } catch (_) {}
-            return {
-                type: 'public-key',
-                id: row.credential_id,
-                transports
-            };
-        });
-
-        res.json({
-            challenge,
-            rpId,
-            timeout: 120000,
-            userVerification: 'required',
-            allowCredentials
-        });
-    });
-});
-
-// Verify WebAuthn assertion and unlock Soft-Locked session
-app.post('/api/auth/passkey/reauth/verify', requireAuthAllowLocked, async (req, res) => {
-    const userRow = req.userRow;
-    const { credential } = req.body || {};
-    if (!credential || !credential.id || !credential.response) {
-        return res.status(400).json({ error: 'Invalid assertion payload' });
-    }
-
-    const expectedChallenge = consumeWebauthnChallenge(userRow.id, 'get');
-    if (!expectedChallenge) {
-        return res.status(400).json({ error: 'Authentication challenge expired. Please try again.' });
-    }
-
-    db.get("SELECT * FROM user_passkeys WHERE credential_id = ?", [credential.id], (err, storedCred) => {
-        if (err) return res.status(500).json({ error: err.message });
-        if (!storedCred) {
-            return res.status(404).json({
-                error: '指定されたパスキーが見つかりません。',
-                code: 'CREDENTIAL_NOT_FOUND',
-                credentialId: credential.id
-            });
-        }
-
-        // Strict account ownership check (prevent cross-account assertion acceptance)
-        if (Number(storedCred.user_id) !== Number(userRow.id)) {
-            auditDb.logEvent({
-                userId: userRow.id,
-                userEmail: userRow.email,
-                eventType: 'login_failed',
-                action: 'ZTA Passkey Unlock Blocked (Account Ownership Mismatch)',
-                status: 'blocked',
-                req: req,
-                details: { credentialId: credential.id }
-            });
-            return res.status(403).json({ error: 'Account ownership mismatch for this passkey.' });
-        }
-
-        try {
-            const clientDataBuf = Buffer.from(credential.response.clientDataJSON, 'base64url');
-            const authDataBuf = Buffer.from(credential.response.authenticatorData, 'base64url');
-            const signatureBuf = Buffer.from(credential.response.signature, 'base64url');
-
-            const clientData = JSON.parse(clientDataBuf.toString('utf8'));
-            if (clientData.type !== 'webauthn.get') {
-                return res.status(400).json({ error: 'Invalid clientData.type' });
-            }
-            if (clientData.challenge !== expectedChallenge) {
-                return res.status(400).json({ error: 'Challenge mismatch' });
-            }
-            const expectedOrigins = getExpectedOrigins(req);
-            if (!expectedOrigins.includes(clientData.origin)) {
-                return res.status(400).json({ error: `Origin mismatch: ${clientData.origin}` });
-            }
-
-            if (authDataBuf.length < 37) {
-                return res.status(400).json({ error: 'Invalid authenticatorData' });
-            }
-            const rpIdHash = authDataBuf.subarray(0, 32);
-            const expectedRpIdHash = crypto.createHash('sha256').update(getRpId(req)).digest();
-            if (!rpIdHash.equals(expectedRpIdHash)) {
-                return res.status(400).json({ error: 'RP ID hash mismatch' });
-            }
-
-            const flags = authDataBuf[32];
-            const userPresent = (flags & 0x01) !== 0;
-            if (!userPresent) {
-                return res.status(400).json({ error: 'User Present (UP) flag not set' });
-            }
-
-            const newSignCount = authDataBuf.readUInt32BE(33);
-            if (newSignCount > 0 && storedCred.sign_count > 0 && newSignCount <= storedCred.sign_count) {
-                return res.status(400).json({ error: 'Passkey signature counter anomaly detected' });
-            }
-
-            // Verify cryptographic signature over authenticatorData || SHA256(clientDataJSON)
-            const clientDataHash = crypto.createHash('sha256').update(clientDataBuf).digest();
-            const signedData = Buffer.concat([authDataBuf, clientDataHash]);
-            const publicKeyObj = crypto.createPublicKey({
-                key: Buffer.from(storedCred.public_key, 'base64url'),
-                format: 'der',
-                type: 'spki'
-            });
-
-            const isSignatureValid = crypto.verify('sha256', signedData, publicKeyObj, signatureBuf);
-            if (!isSignatureValid) {
-                return res.status(401).json({ error: 'Passkey cryptographic signature verification failed' });
-            }
-
-            const nowIso = new Date().toISOString();
-            const onlineStatus = getDefaultOnlineStatusText(userRow);
-
-            db.run("UPDATE user_passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?", [newSignCount, nowIso, storedCred.id]);
-            db.run("UPDATE users SET status_text = ?, last_active_at = ? WHERE id = ?", [onlineStatus, nowIso, userRow.id], async () => {
-                const updatedUser = await buildUnlockedUserPayload({
-                    ...userRow,
-                    status_text: onlineStatus,
-                    last_active_at: nowIso
-                });
-                const hashes = getContextHashes(req);
-                const sessionToken = jwt.sign(
-                    {
-                        id: userRow.id,
-                        googleId: userRow.google_id,
-                        email: userRow.email,
-                        name: userRow.name,
-                        role: userRow.role,
-                        allowed_widgets: updatedUser.allowed_widgets,
-                        allowed_actions: updatedUser.allowed_actions,
-                        allowed_models: updatedUser.allowed_models,
-                        allowed_pods: updatedUser.allowed_pods,
-                        ip_hash: hashes.ipHash,
-                        ua_hash: hashes.uaHash
-                    },
-                    process.env.JWT_SECRET || 'secret',
-                    { expiresIn: '7d' }
-                );
-                res.cookie('token', sessionToken, getSessionCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
-
-                auditDb.logEvent({
-                    userId: userRow.id,
-                    userEmail: userRow.email,
-                    eventType: 'login_success',
-                    action: `ZTA Session Unlocked (Passkey: ${storedCred.device_name || 'Platform'})`,
-                    status: 'success',
-                    req: req,
-                    details: { method: 'webauthn_passkey', credentialId: storedCred.credential_id }
-                });
-
-                res.json({ success: true, user: updatedUser });
-            });
-        } catch (verifyErr) {
-            console.error('[Passkey Reauth Verify Error]:', verifyErr);
-            return res.status(400).json({ error: 'Passkey assertion verification failed: ' + verifyErr.message });
-        }
-    });
-});
+const ztaReauthDeps = {
+    requireAuth,
+    verifyReauthProof: passkeyService.verifyReauthProof
+};
+app.use(createPasskeyAuthRouter({ requireAuth }));
+app.use('/api', createIamChangeRoleRouter(ztaReauthDeps));
+app.use('/api', createPdpGovernanceRouter(ztaReauthDeps));
+app.use('/api/audit', requireAuth, createAuditRouter({
+    db,
+    sqliteDb: db.dbType === 'sqlite' ? db : undefined
+}));
 
 // Auth: Token Exchange (RFC 8693) & Client Credentials for Agent-to-Agent (A2A) authentication
 app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extended: true }), async (req, res) => {
@@ -2375,88 +2343,131 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
         return res.status(400).json({ error: 'invalid_request', error_description: 'grant_type is required' });
     }
 
-    // 1. Client Credentials (A2A) Flow
+    // 1. Client Credentials (A2A) Flow (N-C1 / M-29: dedicated secret, no DB_ENCRYPTION_KEY reuse, no ciphertext match, per-client aud allowlist)
     if (grant_type === 'client_credentials') {
-        if (!audience) {
-            return res.status(400).json({ error: 'invalid_request', error_description: 'audience is required' });
+        if (typeof audience !== 'string' || audience.trim().length === 0 || audience.includes('*')) {
+            return res.status(400).json({ error: 'invalid_request', error_description: 'A specific non-wildcard string audience is required' });
         }
-        
-        // --- 🔒 マルチ・プロバイダー ZTA 認証チェック ---
-        
-        // A) ローカル専用の合言葉（フォールバック用）の確認
-        const internalClientId = 'macos-ui-internal-client';
-        const expectedSecret = process.env.DB_ENCRYPTION_KEY || 'development-encryption-key-123456';
-        
-        let isValidClient = (client_id === internalClientId && client_secret === expectedSecret);
-        
-        // B) 動的データベース（シークレット）照合
-        if (!isValidClient) {
+        const safeAudience = audience.trim();
+        const allowedInternalAudiences = new Set(['mcp:knowledge', 'mcp:gemma', 'mcp:datamart', 'ea-core:host-api']);
+
+        let isValidClient = false;
+        let boundClientId = null;
+
+        // A) Dedicated internal A2A secret (never reuses DB_ENCRYPTION_KEY)
+        const internalClientId = process.env.EA_INTERNAL_CLIENT_ID || 'macos-ui-internal-client';
+        const internalSecret = process.env.EA_INTERNAL_CLIENT_SECRET || null;
+        if (internalSecret && client_id === internalClientId && typeof client_secret === 'string') {
+            const aBuf = Buffer.from(client_secret, 'utf8');
+            const bBuf = Buffer.from(internalSecret, 'utf8');
+            if (aBuf.length === bBuf.length && crypto.timingSafeEqual(aBuf, bBuf) && allowedInternalAudiences.has(safeAudience)) {
+                isValidClient = true;
+                boundClientId = internalClientId;
+            }
+        }
+
+        // B) Dynamic DB mcp_servers credential lookup (N-C1: strictly plaintext decrypted match, forbid legacy/seed creds, strict per-server aud allowlist)
+        const FORBIDDEN_STATIC_CLIENT_IDS = new Set(['macos-ui-internal-client', 'macosui-analyst']);
+        const FORBIDDEN_STATIC_SECRETS = new Set(['development-encryption-key-123456', 'analyst-secret-2026']);
+        if (
+            !isValidClient
+            && typeof client_id === 'string'
+            && client_id.trim().length > 0
+            && !FORBIDDEN_STATIC_CLIENT_IDS.has(client_id.trim())
+            && typeof client_secret === 'string'
+            && client_secret.length > 0
+            && !FORBIDDEN_STATIC_SECRETS.has(client_secret)
+            && safeAudience !== 'ea-core:host-api'
+        ) {
             try {
                 const dbMatch = await new Promise((resolve, reject) => {
-                    db.get("SELECT client_secret FROM mcp_servers WHERE client_id = ?", [client_id], (err, row) => {
-                        if (err) return reject(err);
-                        resolve(row);
-                    });
+                    db.get(
+                        `SELECT id, name, endpoint_url, token_url, connection_mode, domain_key, client_secret
+                           FROM mcp_servers
+                          WHERE client_id = ?`,
+                        [client_id],
+                        (err, row) => {
+                            if (err) return reject(err);
+                            resolve(row);
+                        }
+                    );
                 });
 
-                if (dbMatch && dbMatch.client_secret) {
+                const isLocalTokenExchangeRow = Boolean(
+                    dbMatch
+                    && dbMatch.client_secret
+                    && dbMatch.connection_mode === 'zta_gateway'
+                    && typeof dbMatch.token_url === 'string'
+                    && dbMatch.token_url.includes('/api/auth/token-exchange')
+                );
+
+                if (isLocalTokenExchangeRow) {
                     let decryptedSecret = null;
                     try {
                         decryptedSecret = decrypt(dbMatch.client_secret);
                     } catch (e) {
-                        console.error("[Token Exchange] Decryption error for client_secret:", e);
+                        console.error('[Token Exchange] Decryption error for client_secret');
                     }
-                    
-                    // 暗号・復号結果、または保存されている値そのもの(生の値)ともダブルチェックして一致を確認
-                    const matchDecrypted = decryptedSecret && (client_secret === decryptedSecret);
-                    const matchRaw = client_secret === dbMatch.client_secret;
-                    
-                    if (matchDecrypted || matchRaw) {
+
+                    const compareSafe = (candidate, stored) => {
+                        if (!candidate || !stored) return false;
+                        const cBuf = Buffer.from(String(candidate), 'utf8');
+                        const sBuf = Buffer.from(String(stored), 'utf8');
+                        return cBuf.length === sBuf.length && crypto.timingSafeEqual(cBuf, sBuf);
+                    };
+
+                    // Per-client audience allowlist (strictly bound to this MCP server's own domain, never host-api)
+                    const serverAllowedAudiences = new Set();
+                    const ep = String(dbMatch.endpoint_url || '').toLowerCase();
+                    if (ep.includes('/api/mcp/knowledge/')) serverAllowedAudiences.add('mcp:knowledge');
+                    if (ep.includes('/api/mcp/gemma/')) serverAllowedAudiences.add('mcp:gemma');
+                    if (ep.includes('/api/mcp/datamart/')) serverAllowedAudiences.add('mcp:datamart');
+                    if (dbMatch.domain_key && /^[a-z0-9_-]{2,40}$/i.test(String(dbMatch.domain_key))) {
+                        serverAllowedAudiences.add(`mcp:${String(dbMatch.domain_key).toLowerCase()}`);
+                    }
+
+                    if (
+                        decryptedSecret
+                        && !FORBIDDEN_STATIC_SECRETS.has(decryptedSecret)
+                        && compareSafe(client_secret, decryptedSecret)
+                        && serverAllowedAudiences.has(safeAudience)
+                    ) {
                         isValidClient = true;
+                        boundClientId = client_id;
                     } else {
-                        // セキュリティを担保しつつ、トラブルシュートのためのログ出力 (生の値は伏字)
-                        const obscure = (str) => {
-                            if (!str) return "null";
-                            return str.substring(0, 3) + "...(length:" + str.length + ")";
-                        };
-                        console.warn(`[Token Exchange] Credentials mismatch:
-                          - Input Client ID: ${client_id}
-                          - Input Client Secret (obscured): ${obscure(client_secret)}
-                          - Decrypted Database Secret (obscured): ${obscure(decryptedSecret)}
-                          - Raw Database Secret (obscured): ${obscure(dbMatch.client_secret)}
-                        `);
+                        console.warn(`[Token Exchange] Credentials or audience mismatch for client_id=${client_id}`);
                     }
                 } else {
-                    console.warn(`[Token Exchange] No matching client_id found in database for ID: ${client_id}`);
+                    console.warn(`[Token Exchange] Unknown or non-local client_id=${client_id}`);
                 }
             } catch (dbErr) {
-                console.error("[Token Exchange] Database verification error:", dbErr);
+                console.error('[Token Exchange] Database verification error:', dbErr.message);
             }
         }
 
         if (!isValidClient) {
-            return res.status(401).json({ error: 'invalid_client', error_description: 'Invalid client credentials' });
+            return res.status(401).json({ error: 'invalid_client', error_description: 'Invalid client credentials or audience' });
         }
-        
-        // Issue a short-lived, downscoped Agent Token for internal service
+
+        // Issue a short-lived, audience-scoped A2A Agent Token
         const agentToken = jwt.sign(
-            { 
-                sub: 'system-internal',
-                email: 'system@macosui-internal.local',
-                name: 'MacOSUI Internal Service',
-                aud: audience,
+            {
+                sub: boundClientId || 'system-internal',
+                iss: 'ea-core',
+                aud: safeAudience,
+                typ: 'agent_token',
                 role: 'system',
                 type: 'agent_token'
             },
-            process.env.JWT_SECRET || 'secret',
-            { expiresIn: '1h' }
+            sessionService.getJwtSecret(),
+            { algorithm: 'HS256', expiresIn: '15m' }
         );
-        
+
         return res.json({
             access_token: agentToken,
             issued_token_type: 'urn:ietf:params:oauth:token-type:jwt',
             token_type: 'Bearer',
-            expires_in: 3600
+            expires_in: 900
         });
     }
 
@@ -2464,14 +2475,15 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
     if (grant_type !== 'urn:ietf:params:oauth:grant-type:token-exchange') {
         return res.status(400).json({ error: 'unsupported_grant_type' });
     }
-    if (!audience) {
-        return res.status(400).json({ error: 'invalid_request', error_description: 'audience is required' });
+    if (typeof audience !== 'string' || audience.trim().length === 0 || audience.includes('*')) {
+        return res.status(400).json({ error: 'invalid_request', error_description: 'A specific non-wildcard string audience is required' });
     }
 
-    // Inline requireAuth session validation
-    let sessionToken = null;
+    // Inline requireAuth session validation (supports Passkey Cookie + legacy Cookie)
+    const teCookies = sessionService.extractCookiesFromRequest(req);
+    let sessionToken = teCookies.accessToken || null;
     const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
+    if (!sessionToken && authHeader && authHeader.startsWith('Bearer ')) {
         sessionToken = authHeader.substring(7);
     }
     if (!sessionToken) {
@@ -2482,13 +2494,28 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
         return res.status(401).json({ error: 'unauthorized', error_description: 'Session authentication required for token exchange' });
     }
 
-    jwt.verify(sessionToken, process.env.JWT_SECRET || 'secret', async (err, decoded) => {
+    jwt.verify(sessionToken, sessionService.getJwtSecret(), { algorithms: ['HS256'] }, async (err, decoded) => {
         if (err) {
             return res.status(401).json({ error: 'invalid_token', error_description: 'Invalid or expired session' });
         }
+        if (
+            decoded.type === 'agent_token'
+            || decoded.typ === 'agent_token'
+            || decoded.typ === 'enroll+jwt'
+            || decoded.aud === sessionService.JWT_ENROLL_AUDIENCE
+            || decoded.scope === 'passkey_enroll_only'
+            || decoded.token_type === 'assumed_role'
+        ) {
+            return res.status(401).json({ error: 'invalid_token', error_description: 'Invalid session token type' });
+        }
 
         // Check DB to make sure user still exists and get latest details
-        db.get("SELECT role, native_language FROM users WHERE id = ?", [decoded.id], async (dbErr, row) => {
+        const lookupByUuid = Boolean(!decoded.id && (decoded.user_id || decoded.sub));
+        const lookupSql = lookupByUuid
+            ? "SELECT id, user_uuid, native_language FROM users WHERE user_uuid = ?"
+            : "SELECT id, user_uuid, native_language FROM users WHERE id = ?";
+        const lookupParam = lookupByUuid ? (decoded.user_id || decoded.sub) : decoded.id;
+        db.get(lookupSql, [lookupParam], async (dbErr, row) => {
             if (dbErr || !row) {
                 return res.status(401).json({ error: 'unauthorized', error_description: 'User not found' });
             }
@@ -2500,7 +2527,7 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
                 return res.status(403).json({ error: 'access_denied', error_description: 'Session context mismatch' });
             }
 
-            // Get user permissions and allowed widgets via ZTA PDP
+            // Get user permissions and allowed widgets via ZTA PDP (M-19: Zero Standing Privileges — never use legacy users.role)
             let rbacPolicies;
             try {
                 const rawPdp = JSON.parse(await db.getSetting('RBAC_POLICIES') || '{}');
@@ -2508,8 +2535,19 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
             } catch(e) {
                 rbacPolicies = ztaPdpService.hydrateAllPolicies({});
             }
-            
-            const roles = (row.role || 'user').split(',').map(r => r.trim());
+
+            const roles = ['user'];
+            const assumedHeader = typeof req.headers['x-assumed-role-token'] === 'string'
+                ? req.headers['x-assumed-role-token'].trim()
+                : null;
+            if (assumedHeader) {
+                try {
+                    const verified = await changeRoleService.verifyAssumedRoleToken(assumedHeader, row.user_uuid || null);
+                    if (verified?.assumed_role) roles.push(verified.assumed_role);
+                } catch (_) {
+                    return res.status(401).json({ error: 'invalid_token', error_description: 'Invalid assumed role token' });
+                }
+            }
             const allowed_widgets_set = new Set();
             const allowed_actions_set = new Set();
             let maxLevelRank = 0;
@@ -2520,7 +2558,7 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
                 const policy = rbacPolicies[roleName] || {};
                 (policy.allowed_widgets || []).forEach(w => allowed_widgets_set.add(w));
                 (policy.allowed_actions || []).forEach(a => allowed_actions_set.add(a));
-                const lvl = policy.widget_levels?.[cleanWidgetId] || (roleName === 'admin' ? 'manage' : 'none');
+                const lvl = policy.widget_levels?.[cleanWidgetId] || 'none';
                 const rnk = ztaPdpService.LEVEL_RANK?.[lvl] || 0;
                 if (rnk > maxLevelRank) {
                     maxLevelRank = rnk;
@@ -2557,7 +2595,7 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
                     role: row.role,
                     type: 'agent_token'
                 },
-                process.env.JWT_SECRET || 'secret',
+                sessionService.getJwtSecret(),
                 { expiresIn: '1h' }
             );
 
@@ -2595,16 +2633,25 @@ function requireAgentOrUserAuth(req, res, next) {
         return res.status(401).json({ error: 'Not authenticated' });
     }
 
-    jwt.verify(token, process.env.JWT_SECRET || 'secret', (err, decoded) => {
+    jwt.verify(token, sessionService.getJwtSecret(), { algorithms: ['HS256'] }, (err, decoded) => {
         if (err) {
             return res.status(403).json({ error: 'Invalid or expired token' });
         }
 
+        // rv-1 N-2: Reject enroll+jwt / assumed_role tokens
+        if (
+            decoded.typ === 'enroll+jwt'
+            || decoded.aud === sessionService.JWT_ENROLL_AUDIENCE
+            || decoded.scope === 'passkey_enroll_only'
+            || decoded.token_type === 'assumed_role'
+        ) {
+            return res.status(401).json({ error: 'Invalid token type' });
+        }
+
         // If it is an Agent-to-Agent (A2A) token
         if (decoded.type === 'agent_token') {
-            // Verify if the token was issued for accessing this specific API resource.
-            // Under our model, the audience (aud) for knowledge base MCP can be 'app:knowledge-base' or 'mcp:knowledge'
-            const validAudiences = ['app:knowledge-base', 'mcp:knowledge', 'app:gemma', 'mcp:gemma', '*'];
+            // Verify if the token was issued for accessing this specific API resource (no wildcard '*')
+            const validAudiences = ['app:knowledge-base', 'mcp:knowledge', 'app:gemma', 'mcp:gemma'];
             if (!validAudiences.includes(decoded.aud)) {
                 return res.status(403).json({ error: 'Access denied. Invalid audience for agent token.' });
             }
@@ -2622,7 +2669,7 @@ function requireAgentOrUserAuth(req, res, next) {
             if (decoded && decoded.id) {
                 db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [decoded.id]);
             }
-            auditDb.logEvent({
+            safeAuditLog({
                 userId: decoded.id,
                 userEmail: decoded.email,
                 eventType: 'session_hijacking_detected',
@@ -2661,7 +2708,7 @@ function requireAgentOrUserAuth(req, res, next) {
 
             if (idleMs >= hardLogoutTimeoutMs) {
                 db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [decoded.id]);
-                auditDb.logEvent({
+                safeAuditLog({
                     userId: decoded.id,
                     userEmail: row.email || decoded.email,
                     eventType: 'session_timeout',
@@ -2694,8 +2741,10 @@ function requireAgentOrUserAuth(req, res, next) {
                 });
             }
             
+            // M-19: Zero Standing Privileges — never use legacy users.role as standing privilege
             req.user = decoded;
-            req.user.role = row.role;
+            req.user.base_role = 'user';
+            req.user.role = 'user';
             req.user.native_language = row.native_language;
             
             let rbacPolicies;
@@ -2706,7 +2755,7 @@ function requireAgentOrUserAuth(req, res, next) {
             }
             rbacPolicies = ztaPdpService.hydrateAllPolicies(rbacPolicies);
             
-            const roles = (row.role || 'user').split(',').map(r => r.trim());
+            const roles = ['user'];
             const allowed_widgets_set = new Set();
             const allowed_actions_set = new Set();
             let hasWildcardModels = false;
@@ -2736,22 +2785,60 @@ function requireAgentOrUserAuth(req, res, next) {
     });
 }
 
-// Middleware to check user auth (ZTA Real-time PDP Enforcement with Dynamic Context Check & Session Liveness)
+// Middleware to check user auth (ZTA Zero Standing Privileges + Assumed-Role Verification + Session Liveness)
 function requireAuth(req, res, next) {
-    const token = req.cookies.token;
-    if (!token) return res.status(401).json({ error: 'Not authenticated', code: 'SESSION_EXPIRED' });
-    jwt.verify(token, process.env.JWT_SECRET || 'secret', (err, decoded) => {
+    const cookies = sessionService.extractCookiesFromRequest(req);
+    // rv-1 N-1: extractCookiesFromRequest returns { accessToken, refreshToken, preauth, enrollToken, raw }
+    const passkeyAccessToken = cookies.accessToken || null;
+    const legacyCookieToken = (req.cookies && req.cookies.token) || (cookies.raw && cookies.raw.token) || null;
+    const authHeader = String(req.headers.authorization || '');
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+
+    // Determine primary session token (prefer __Host-ea_at / ea_at, fallback to legacy token cookie or non-assumed Bearer)
+    let sessionToken = passkeyAccessToken || legacyCookieToken;
+    let bearerIsAssumedRole = false;
+    if (bearerToken) {
+        const peek = jwt.decode(bearerToken);
+        if (peek && (peek.token_type === 'assumed_role' || peek.assumed_role)) {
+            bearerIsAssumedRole = true;
+        } else if (!sessionToken) {
+            sessionToken = bearerToken;
+        }
+    }
+
+    if (!sessionToken) {
+        return res.status(401).json({ error: 'Not authenticated', code: 'SESSION_EXPIRED' });
+    }
+
+    jwt.verify(sessionToken, sessionService.getJwtSecret(), { algorithms: ['HS256'] }, (err, decoded) => {
         if (err) {
-            try {
-                const expiredDecoded = jwt.decode(token);
-                if (expiredDecoded && expiredDecoded.id) {
-                    db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [expiredDecoded.id]);
-                }
-            } catch (_) {}
+            // N-A1: 署名未検証 JWT のデコード内容による DB 状態変更は行わない
             clearSessionCookie(req, res);
             return res.status(401).json({ error: 'Invalid or expired token', code: 'SESSION_EXPIRED' });
         }
-        
+
+        // M-02 & rv-1 N-2: Never accept agent_token, enroll+jwt, passkey_enroll_only, or assumed_role token as a primary user session
+        if (
+            decoded.type === 'agent_token'
+            || decoded.typ === 'agent_token'
+            || decoded.typ === 'enroll+jwt'
+            || decoded.aud === sessionService.JWT_ENROLL_AUDIENCE
+            || decoded.scope === 'passkey_enroll_only'
+            || decoded.token_type === 'assumed_role'
+        ) {
+            return res.status(401).json({ error: 'Invalid session token type', code: 'INVALID_TOKEN_TYPE' });
+        }
+        // rv-1 N-2: Passkey Access JWT (typ === 'at+jwt' / family_id) must carry valid iss / aud / scope
+        if (decoded.typ === 'at+jwt' || decoded.family_id) {
+            if (
+                decoded.iss !== sessionService.JWT_ISSUER
+                || decoded.aud !== sessionService.JWT_ACCESS_AUDIENCE
+                || decoded.scope !== 'standard'
+            ) {
+                return res.status(401).json({ error: 'Invalid access token claims', code: 'INVALID_TOKEN_CLAIMS' });
+            }
+        }
+
         // ZTA動的コンテキスト検証 (セッションハイジャック防止)
         const hashes = getContextHashes(req);
         const isContextValid = !decoded.ip_hash || (decoded.ip_hash === hashes.ipHash && decoded.ua_hash === hashes.uaHash);
@@ -2759,17 +2846,17 @@ function requireAuth(req, res, next) {
             if (decoded && decoded.id) {
                 db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [decoded.id]);
             }
-            auditDb.logEvent({
+            safeAuditLog({
                 userId: decoded.id,
                 userEmail: decoded.email,
                 eventType: 'session_hijacking_detected',
                 action: `${req.method} ${req.originalUrl}`,
                 status: 'blocked',
                 req: req,
-                details: { 
-                    expectedIpHash: decoded.ip_hash, 
-                    gotIpHash: hashes.ipHash, 
-                    expectedUaHash: decoded.ua_hash, 
+                details: {
+                    expectedIpHash: decoded.ip_hash,
+                    gotIpHash: hashes.ipHash,
+                    expectedUaHash: decoded.ua_hash,
                     gotUaHash: hashes.uaHash,
                     clientIp: hashes.ip,
                     userAgent: hashes.ua
@@ -2779,93 +2866,223 @@ function requireAuth(req, res, next) {
             return res.status(401).json({ error: 'Session context mismatch. Security policy requires re-authentication.', code: 'SESSION_EXPIRED' });
         }
 
-        // ZTA Real-time PDP check + Session Liveness enforcement
-        db.get("SELECT role, native_language, email, status_text, last_active_at FROM users WHERE id = ?", [decoded.id], async (err, row) => {
-            if (err || !row) {
+        const lookupByUuid = Boolean(!decoded.id && (decoded.user_id || decoded.sub));
+        const userQuery = lookupByUuid
+            ? "SELECT id, user_uuid, tenant_id, permission_boundary, role, native_language, email, name, status_text, last_active_at FROM users WHERE user_uuid = ?"
+            : "SELECT id, user_uuid, tenant_id, permission_boundary, role, native_language, email, name, status_text, last_active_at FROM users WHERE id = ?";
+        const userParam = lookupByUuid ? (decoded.user_id || decoded.sub) : decoded.id;
+
+        // ZTA Real-time PDP check + Session Liveness & Family enforcement
+        db.get(userQuery, [userParam], async (dbErr, row) => {
+            if (dbErr || !row) {
                 clearSessionCookie(req, res);
                 return res.status(401).json({ error: 'User not found in database', code: 'SESSION_EXPIRED' });
             }
 
-            if (!row.last_active_at) {
-                clearSessionCookie(req, res);
-                return res.status(401).json({ error: 'Session terminated. Please sign in again.', code: 'SESSION_EXPIRED' });
-            }
+            const tenantId = row.tenant_id || decoded.tenant_id || db.DEFAULT_TENANT_ID;
 
-            const maxLockCount = await getSessionLockMaxCount();
-            const hardLogoutTimeoutMs = maxLockCount * SESSION_IDLE_TIMEOUT_MS;
-            const lastActiveMs = new Date(row.last_active_at).getTime();
-            const idleMs = isNaN(lastActiveMs) ? Infinity : (Date.now() - lastActiveMs);
-
-            if (idleMs >= hardLogoutTimeoutMs) {
-                db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [decoded.id]);
-                auditDb.logEvent({
-                    userId: decoded.id,
-                    userEmail: row.email || decoded.email,
-                    eventType: 'session_timeout',
-                    action: `ZTA Server-Side Forced Logout (${req.method} ${req.originalUrl})`,
-                    status: 'blocked',
-                    req: req,
-                    details: {
-                        reason: 'max_lock_cycles_exceeded',
-                        lastActiveAt: row.last_active_at,
-                        maxLockCount,
-                        idleTimeoutMinutes: Math.round(hardLogoutTimeoutMs / 60000)
+            // M-03: Check signed family_id claim (NOT merely cookie name) and verify auth_session_families DB state + DPoP cnf.jkt
+            const isVerifiedPasskeyFamily = Boolean(decoded.family_id && decoded.auth_method === 'webauthn_passkey');
+            if (isVerifiedPasskeyFamily) {
+                try {
+                    const familyCheck = await sessionService.verifySessionFamilyActive(
+                        tenantId,
+                        decoded.family_id,
+                        row.user_uuid || decoded.user_id || decoded.sub
+                    );
+                    if (!familyCheck || !familyCheck.active) {
+                        clearSessionCookie(req, res);
+                        return res.status(401).json({ error: 'Session family revoked or compromised.', code: 'SESSION_REVOKED' });
                     }
-                });
-                clearSessionCookie(req, res);
-                return res.status(401).json({ error: 'Session idle timeout exceeded. Please sign in again.', code: 'SESSION_EXPIRED' });
+                } catch (famErr) {
+                    clearSessionCookie(req, res);
+                    return res.status(401).json({ error: 'Session family verification failed.', code: 'SESSION_EXPIRED' });
+                }
+
+                // M-03: Enforce DPoP proof verification whenever access token carries cnf.jkt binding
+                if (decoded.cnf && decoded.cnf.jkt) {
+                    const dpopHeader = req.headers.dpop || req.headers.DPoP;
+                    if (!dpopHeader) {
+                        return res.status(401).json({ error: 'DPoP proof header is required for sender-constrained token.', code: 'DPOP_REQUIRED' });
+                    }
+                    try {
+                        const expectedHtu = `${req.protocol}://${req.get('host')}${req.originalUrl.split('?')[0]}`;
+                        const dpopRes = sessionService.verifyDpopProof(dpopHeader, {
+                            method: req.method,
+                            url: expectedHtu,
+                            expectedMethod: req.method,
+                            expectedHtu,
+                            expectedJkt: decoded.cnf.jkt
+                        });
+                        if (!dpopRes || !dpopRes.valid) {
+                            return res.status(401).json({ error: 'Invalid DPoP proof.', code: 'DPOP_INVALID' });
+                        }
+                    } catch (_) {
+                        return res.status(401).json({ error: 'Invalid DPoP proof.', code: 'DPOP_INVALID' });
+                    }
+                }
+            } else {
+                // M-01 & m-5: Reject legacy OAuth 'token' cookie when tenant is in enterprise_strict mode (fail-closed on DB error)
+                try {
+                    const opMode = await db.withRlsTransaction('ea_app_role', { tenant_id: tenantId }, async (tx) =>
+                        iamService.getTenantOperationMode(tx, tenantId)
+                    );
+                    if (opMode === 'enterprise_strict') {
+                        clearSessionCookie(req, res);
+                        return res.status(401).json({
+                            error: 'Enterprise Strict モードではパスキー認証セッションのみ許可されます。',
+                            code: 'PASSKEY_SESSION_REQUIRED'
+                        });
+                    }
+                } catch (modeErr) {
+                    console.error('[Auth] Failed to verify tenant operation_mode (fail-closed):', modeErr?.message || modeErr);
+                    return res.status(503).json({
+                        error: 'テナント認証ポリシーを検証できないためリクエストを拒否しました（fail-closed）。',
+                        code: 'AUTH_POLICY_UNAVAILABLE'
+                    });
+                }
+
+                if (!row.last_active_at) {
+                    clearSessionCookie(req, res);
+                    return res.status(401).json({ error: 'Session terminated. Please sign in again.', code: 'SESSION_EXPIRED' });
+                }
+
+                const maxLockCount = await getSessionLockMaxCount();
+                const hardLogoutTimeoutMs = maxLockCount * SESSION_IDLE_TIMEOUT_MS;
+                const lastActiveMs = new Date(row.last_active_at).getTime();
+                const idleMs = isNaN(lastActiveMs) ? Infinity : (Date.now() - lastActiveMs);
+
+                if (idleMs >= hardLogoutTimeoutMs) {
+                    db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [row.id]);
+                    safeAuditLog({
+                        userId: row.id,
+                        userEmail: row.email || decoded.email,
+                        eventType: 'session_timeout',
+                        action: `ZTA Server-Side Forced Logout (${req.method} ${req.originalUrl})`,
+                        status: 'blocked',
+                        req: req,
+                        details: {
+                            reason: 'max_lock_cycles_exceeded',
+                            lastActiveAt: row.last_active_at,
+                            maxLockCount,
+                            idleTimeoutMinutes: Math.round(hardLogoutTimeoutMs / 60000)
+                        }
+                    });
+                    clearSessionCookie(req, res);
+                    return res.status(401).json({ error: 'Session idle timeout exceeded. Please sign in again.', code: 'SESSION_EXPIRED' });
+                }
+
+                const isSoftLocked = (row.status_text || '').toLowerCase() === 'offline' || (idleMs >= SESSION_IDLE_TIMEOUT_MS);
+                if (isSoftLocked) {
+                    const lockCount = Math.max(1, Math.min(maxLockCount - 1, Math.floor(idleMs / SESSION_IDLE_TIMEOUT_MS) || 1));
+                    if ((row.status_text || '').toLowerCase() !== 'offline') {
+                        db.run("UPDATE users SET status_text = 'Offline' WHERE id = ?", [row.id]);
+                    }
+                    return res.status(401).json({
+                        error: 'Session is locked due to inactivity. Please re-authenticate to continue.',
+                        code: 'SESSION_LOCKED',
+                        lockCount,
+                        maxLockCount,
+                        lastActiveAt: row.last_active_at
+                    });
+                }
             }
 
-            const isSoftLocked = (row.status_text || '').toLowerCase() === 'offline' || (idleMs >= SESSION_IDLE_TIMEOUT_MS);
-            if (isSoftLocked) {
-                const lockCount = Math.max(1, Math.min(maxLockCount - 1, Math.floor(idleMs / SESSION_IDLE_TIMEOUT_MS) || 1));
-                if ((row.status_text || '').toLowerCase() !== 'offline') {
-                    db.run("UPDATE users SET status_text = 'Offline' WHERE id = ?", [decoded.id]);
+            // Zero Standing Privileges: base session always starts as 'user'
+            const userUuid = row.user_uuid || decoded.user_id || decoded.sub || null;
+            req.user = {
+                ...decoded,
+                id: row.id,
+                user_uuid: userUuid,
+                userId: userUuid,
+                tenant_id: tenantId,
+                tenantId,
+                email: row.email || decoded.email,
+                name: row.name || decoded.name,
+                native_language: row.native_language,
+                permission_boundary: row.permission_boundary || 'standard-user-boundary',
+                base_role: 'user',
+                role: 'user',
+                assumed_role: null,
+                role_session_id: null,
+                workspace_id: null
+            };
+            req.assumedRole = null;
+            req.activeRole = null;
+
+            // Verify Assumed-Role JWT (Change Role) if presented
+            const explicitAssumed = typeof req.headers['x-assumed-role-token'] === 'string'
+                ? req.headers['x-assumed-role-token'].trim()
+                : null;
+            const assumedToken = explicitAssumed || (bearerIsAssumedRole ? bearerToken : null);
+            if (assumedToken) {
+                try {
+                    const verifiedRole = await changeRoleService.verifyAssumedRoleToken(assumedToken, userUuid);
+                    req.assumedRole = verifiedRole;
+                    req.activeRole = verifiedRole.assumed_role;
+                    req.user.assumed_role = verifiedRole.assumed_role;
+                    req.user.role_session_id = verifiedRole.role_session_id;
+                    req.user.workspace_id = verifiedRole.workspace_id || null;
+                    req.user.role = verifiedRole.assumed_role;
+                } catch (roleErr) {
+                    const status = roleErr?.statusCode || 401;
+                    return res.status(status).json({
+                        error: roleErr?.message || 'Invalid or expired assumed role token',
+                        code: roleErr?.code || 'INVALID_ASSUMED_ROLE_TOKEN'
+                    });
                 }
-                return res.status(401).json({
-                    error: 'Session is locked due to inactivity. Please re-authenticate to continue.',
-                    code: 'SESSION_LOCKED',
-                    lockCount,
-                    maxLockCount,
-                    lastActiveAt: row.last_active_at
-                });
             }
-            
-            req.user = decoded;
-            req.user.role = row.role;
-            req.user.native_language = row.native_language;
-            
+
             let rbacPolicies;
             try {
                 rbacPolicies = JSON.parse(await db.getSetting('RBAC_POLICIES') || '{}');
-            } catch(e) {
+            } catch (e) {
                 rbacPolicies = {};
             }
             rbacPolicies = ztaPdpService.hydrateAllPolicies(rbacPolicies);
-            
-            const roles = (row.role || 'user').split(',').map(r => r.trim());
+
+            // M-18: Permission Boundary 厳守 — 統制系ロールに '*' / 'admin' を自動合成せず、ロール別の最小許可アクションのみ写像
+            const effectiveRoles = ['user'];
+            if (req.user.assumed_role) {
+                effectiveRoles.push(req.user.assumed_role);
+            }
+
             const allowed_widgets_set = new Set();
             const allowed_actions_set = new Set();
             let hasWildcardModels = false;
             const allowed_models_set = new Set();
-            
-            roles.forEach(r => {
+
+            effectiveRoles.forEach((r) => {
                 const policy = rbacPolicies[r] || rbacPolicies['user'] || {};
-                (policy.allowed_widgets || []).forEach(w => allowed_widgets_set.add(w));
-                (policy.allowed_actions || []).forEach(a => allowed_actions_set.add(a));
-                (policy.allowed_models || []).forEach(m => {
+                (policy.allowed_widgets || []).forEach((w) => allowed_widgets_set.add(w));
+                (policy.allowed_actions || []).forEach((a) => allowed_actions_set.add(a));
+                (policy.allowed_models || []).forEach((m) => {
                     if (m === '*') hasWildcardModels = true;
                     allowed_models_set.add(m);
                 });
             });
-            
-            // Universal default widgets (only settings is universally added; other widgets follow PDP RBAC_POLICIES)
-            ['app:settings'].forEach(w => allowed_widgets_set.add(w));
-            
+
+            // Explicit per-role action mapping (strictly enforcing SoD: iam-admin cannot touch PDP/business data, etc.)
+            const CONTROL_ACTION_MAP = {
+                'iam-admin': ['action:manage_roles', 'action:manage_users'],
+                'pdp-admin': ['action:manage_system_settings', 'action:manage_pdp'],
+                'audit-admin': ['action:view_audit_logs'],
+                'mcp-admin': ['action:manage_mcp_servers'],
+                'mcp-pdp-editor': ['action:manage_mcp_servers'],
+                'knowledge-admin': ['action:manage_knowledge'],
+                'knowledge-pdp-editor': ['action:manage_knowledge'],
+                'root-breakglass': ['action:manage_roles', 'action:manage_system_settings', 'action:manage_pdp']
+            };
+            if (req.user.assumed_role && CONTROL_ACTION_MAP[req.user.assumed_role]) {
+                CONTROL_ACTION_MAP[req.user.assumed_role].forEach((a) => allowed_actions_set.add(a));
+            }
+
+            ['app:settings'].forEach((w) => allowed_widgets_set.add(w));
+
             req.user.allowed_widgets = allowed_widgets_set.has('*') ? ['*'] : Array.from(allowed_widgets_set);
             req.user.allowed_actions = allowed_actions_set.has('*') ? ['*'] : Array.from(allowed_actions_set);
             req.user.allowed_models = hasWildcardModels ? ['*'] : Array.from(allowed_models_set);
-            
+
             next();
         });
     });
@@ -2922,7 +3139,8 @@ async function isExternalUser(user) {
 
 // Middleware for web pages (HTML) to gracefully redirect to login error
 function requireAuthPage(req, res, next) {
-    const token = req.cookies.token;
+    const cookies = sessionService.extractCookiesFromRequest(req);
+    const token = cookies.accessToken || (req.cookies && req.cookies.token) || (cookies.raw && cookies.raw.token) || null;
     if (!token) {
         return res.status(401).send(`
             <html>
@@ -2935,8 +3153,17 @@ function requireAuthPage(req, res, next) {
             </html>
         `);
     }
-    jwt.verify(token, process.env.JWT_SECRET || 'secret', (err, decoded) => {
-        if (err) {
+    jwt.verify(token, sessionService.getJwtSecret(), { algorithms: ['HS256'] }, (err, decoded) => {
+        if (
+            err
+            || !decoded
+            || decoded.type === 'agent_token'
+            || decoded.typ === 'agent_token'
+            || decoded.typ === 'enroll+jwt'
+            || decoded.aud === sessionService.JWT_ENROLL_AUDIENCE
+            || decoded.scope === 'passkey_enroll_only'
+            || decoded.token_type === 'assumed_role'
+        ) {
             return res.status(403).send(`
                 <html>
                 <head><style>body { font-family: sans-serif; background: #1e1e1e; color: #d4d4d4; padding: 2rem; } a { color: #58a6ff; }</style></head>
@@ -2948,7 +3175,7 @@ function requireAuthPage(req, res, next) {
                 </html>
             `);
         }
-        req.user = decoded;
+        req.user = { ...decoded, base_role: 'user', role: 'user' };
         next();
     });
 }
@@ -2963,7 +3190,7 @@ function requirePermission(action) {
             const hasPermission = allowedActions.includes('*') || allowedActions.includes(action);
             
             if (!hasPermission) {
-                auditDb.logEvent({
+                safeAuditLog({
                     userId: req.user.id,
                     userEmail: req.user.email,
                     eventType: 'permission_denied',
@@ -2994,7 +3221,7 @@ function requireWidgetAccess(widgetId) {
             const hasAccess = allowedWidgets.includes('*') || allowedWidgets.includes(widgetId);
             
             if (!hasAccess) {
-                auditDb.logEvent({
+                safeAuditLog({
                     userId: req.user.id,
                     userEmail: req.user.email,
                     eventType: 'permission_denied',
@@ -3014,7 +3241,7 @@ function requireWidgetAccess(widgetId) {
                 if (isKnowledgeCreation || isDeepResearchStart) {
                     const effLevel = await ztaPdpService.evaluateUserWidgetLevel(req.user, cleanWidgetId);
                     if (effLevel === 'read') {
-                        auditDb.logEvent({
+                        safeAuditLog({
                             userId: req.user.id,
                             userEmail: req.user.email,
                             eventType: 'permission_denied',
@@ -3048,7 +3275,7 @@ app.get('/api/users', requireAuth, (req, res) => {
     if (!allowed.includes('*') && !allowed.includes('action:manage_users') && !allowed.includes('action:invite_users')) {
         return res.status(403).json({ error: 'Permission denied' });
     }
-    db.all("SELECT id, email, name, avatar_url, role, native_language, deep_research_enabled, created_at FROM users", (err, rows) => {
+    db.all("SELECT id, user_uuid, email, name, avatar_url, role, permission_boundary, native_language, deep_research_enabled, created_at FROM users", (err, rows) => {
         if (err) return res.status(500).json({ error: 'Database error' });
         res.json(rows);
     });
@@ -3104,73 +3331,150 @@ app.get('/api/users/:id/permissions', requireAuth, (req, res) => {
     });
 });
 
-app.put('/api/users/:id/role', requirePermission('action:manage_roles'), (req, res) => {
+// M-13 / U-03 / R-S1 / R-S2 / N-U2: PUT /api/users/:id/role — enforce iam-admin Change Role, tenant boundary, allowlist non-privileged business roles, fail-closed audit
+app.put('/api/users/:id/role', requireAuth, async (req, res) => {
     const { id } = req.params;
-    const { role } = req.body;
-    
-    // First fetch the target user to see if they currently have the admin role
-    db.get("SELECT role FROM users WHERE id = ?", [id], (err, targetUser) => {
-        if (err) return res.status(500).json({ error: 'Database error' });
-        if (!targetUser) return res.status(404).json({ error: 'User not found' });
-        
-        const currentRoles = (targetUser.role || '').split(',').map(r => r.trim());
-        const isCurrentlyAdmin = currentRoles.includes('admin');
-        
-        const newRoles = (role || '').split(',').map(r => r.trim());
-        const isNewAdmin = newRoles.includes('admin');
-        
-        const proceedWithUpdate = () => {
-            db.run("UPDATE users SET role = ? WHERE id = ?", [role, id], function(err) {
-                if (err) {
-                    auditDb.logEvent({
-                        userId: req.user.id,
-                        userEmail: req.user.email,
-                        eventType: 'role_changed',
-                        action: `PUT /api/users/${id}/role`,
-                        status: 'failure',
-                        req: req,
-                        details: { error: 'Database error', targetUserId: id }
-                    });
-                    return res.status(500).json({ error: 'Database error' });
-                }
-                if (this.changes === 0) return res.status(404).json({ error: 'User not found' });
-                
-                // 成功を監査ログに記録
-                auditDb.logEvent({
-                    userId: req.user.id,
-                    userEmail: req.user.email,
-                    eventType: 'role_changed',
-                    action: `PUT /api/users/${id}/role`,
-                    status: 'success',
-                    req: req,
-                    details: { targetUserId: id, newRole: role }
-                });
-                
-                res.json({ success: true, role });
-            });
-        };
+    const { role } = req.body || {};
+    const tenantId = req.user?.tenant_id || db.DEFAULT_TENANT_ID;
+    const actorUuid = req.user?.user_uuid || req.user?.sub || '00000000-0000-4000-8000-000000000000';
+    const ipAddress = req.ip || '127.0.0.1';
+    const userAgent = String(req.headers['user-agent'] || 'ea-core/1.0').slice(0, 512);
 
-        if (isCurrentlyAdmin && !isNewAdmin) {
-            // Safety Validation: Safeguard 2 - Admin demotion check
-            db.all("SELECT id, role FROM users", [], (err, allUsers) => {
-                if (err) return res.status(500).json({ error: 'Database error' });
-                
-                // Count how many users currently have the admin role
-                const adminCount = allUsers.filter(u => {
-                    const uRoles = (u.role || '').split(',').map(r => r.trim());
-                    return uRoles.includes('admin');
-                }).length;
-                
-                if (adminCount <= 1) {
-                    return res.status(400).json({ error: 'Cannot demote the only administrator in the system.' });
-                }
-                
-                proceedWithUpdate();
+    const recordRoleDeny = async (code, errMsg) => {
+        try {
+            await iamService.recordDenyEvent({
+                tenant_id: tenantId,
+                actor_id: actorUuid,
+                actor_role: 'user',
+                assumed_role: req.user?.assumed_role || null,
+                role_session_id: req.user?.role_session_id || null,
+                domain: 'iam',
+                resource_type: 'user_business_role',
+                resource_id: String(id),
+                action: 'authz:deny',
+                reason: code,
+                diff_after: { error: errMsg, requested_role: role || null },
+                ip_address: ipAddress,
+                user_agent: userAgent
             });
-        } else {
-            proceedWithUpdate();
+        } catch (_) {}
+    };
+
+    if (!['iam-admin', 'root-breakglass'].includes(req.user?.assumed_role)) {
+        const msg = 'ロール変更には iam-admin または root-breakglass の Change Role が必要です。';
+        await recordRoleDeny('IAM_ADMIN_REQUIRED', msg);
+        return res.status(403).json({ error: msg, code: 'IAM_ADMIN_REQUIRED' });
+    }
+    const targetNumericId = Number.parseInt(id, 10);
+    if (!Number.isFinite(targetNumericId)) {
+        return res.status(400).json({ error: 'ユーザー ID が不正です。', code: 'INVALID_USER_ID' });
+    }
+    if (targetNumericId === Number(req.user.id)) {
+        const msg = '職務分掌（SoD）違反: 自身のロール変更は禁止されています。';
+        await recordRoleDeny('SOD_SELF_ESCALATION_BLOCKED', msg);
+        return res.status(403).json({ error: msg, code: 'SOD_SELF_ESCALATION_BLOCKED' });
+    }
+    const PRIVILEGED_CONTROL_ROLES = new Set([
+        'admin', 'root-breakglass', 'iam-admin', 'pdp-admin', 'audit-admin',
+        'mcp-admin', 'knowledge-admin', 'mcp-pdp-editor', 'knowledge-pdp-editor'
+    ]);
+    const requestedRoles = String(role || '').split(',').map((r) => r.trim().toLowerCase()).filter(Boolean);
+    if (requestedRoles.length === 0) {
+        return res.status(400).json({ error: '有効な業務ロールを指定してください。', code: 'INVALID_ROLE' });
+    }
+    if (requestedRoles.some((r) => r.includes('admin') || PRIVILEGED_CONTROL_ROLES.has(r) || r.endsWith('-pdp-editor'))) {
+        const msg = 'Zero Standing Privileges により、管理ロールは /api/iam/users/:userUuid/assumeable-roles（4-eyes 承認付き）経由でのみ付与できます。';
+        await recordRoleDeny('USE_ASSUMEABLE_ROLES_API', msg);
+        return res.status(403).json({ error: msg, code: 'USE_ASSUMEABLE_ROLES_API' });
+    }
+
+    // N-U2 / R2-U7: 許可リスト方式（RBAC_POLICIES に存在し、明示列挙した特権アクションを含まない非特権業務ロールのみ許可）
+    let rbacPolicies = {};
+    try {
+        rbacPolicies = JSON.parse((await db.getSetting('RBAC_POLICIES')) || '{}');
+    } catch (_) {
+        rbacPolicies = {};
+    }
+    const PRIVILEGED_ACTIONS = new Set([
+        '*',
+        'action:manage_users',
+        'action:manage_roles',
+        'action:manage_pdp',
+        'action:manage_mcp_servers',
+        'action:manage_system_settings',
+        'action:view_audit_logs'
+    ]);
+    for (const r of requestedRoles) {
+        const policy = rbacPolicies[r];
+        if (!policy) {
+            const msg = `未定義の業務ロール '${r}' は指定できません。`;
+            await recordRoleDeny('UNKNOWN_BUSINESS_ROLE', msg);
+            return res.status(403).json({ error: msg, code: 'UNKNOWN_BUSINESS_ROLE' });
         }
-    });
+        const actions = Array.isArray(policy.allowed_actions) ? policy.allowed_actions : [];
+        if (actions.some((a) => PRIVILEGED_ACTIONS.has(a))) {
+            const msg = `特権アクションを含むロール '${r}' は業務ロール API から付与できません。`;
+            await recordRoleDeny('PRIVILEGED_ROLE_DENIED', msg);
+            return res.status(403).json({ error: msg, code: 'PRIVILEGED_ROLE_DENIED' });
+        }
+    }
+
+    const sanitizedRole = requestedRoles.join(',');
+
+    try {
+        const result = await db.withRlsTransaction('ea_app_role', {
+            tenant_id: tenantId,
+            actor_id: actorUuid,
+            assumed_role: req.user.assumed_role
+        }, async (tx) => {
+            const targetUser = await tx.get(
+                'SELECT id, user_uuid, email, role FROM users WHERE id = ? AND tenant_id = ?',
+                [targetNumericId, tenantId]
+            );
+            if (!targetUser) {
+                throw new iamService.ZtaSecurityError(404, 'USER_NOT_FOUND', '対象ユーザーが見つかりません。');
+            }
+            if (tx.dbType === 'postgres') {
+                const pgRes = await tx.get(
+                    'SELECT iam_update_user_business_role($1::uuid, $2::integer, $3::varchar) AS updated_count',
+                    [tenantId, targetNumericId, sanitizedRole]
+                );
+                if (!pgRes || Number(pgRes.updated_count) !== 1) {
+                    throw new iamService.ZtaSecurityError(403, 'ROLE_UPDATE_REJECTED', '業務ロールの更新に失敗しました。');
+                }
+            } else {
+                await tx.run(
+                    'UPDATE users SET role = ? WHERE id = ? AND tenant_id = ?',
+                    [sanitizedRole, targetNumericId, tenantId]
+                );
+            }
+            // R-S2: fail-closed 監査（同一トランザクション内で await。失敗時はロールバック）
+            await iamService.appendAuditFailClosed(tx, {
+                tenant_id: tenantId,
+                actor_id: actorUuid,
+                actor_role: 'user',
+                assumed_role: req.user.assumed_role,
+                role_session_id: req.user.role_session_id || null,
+                domain: 'iam',
+                resource_type: 'user_business_role',
+                resource_id: targetUser.user_uuid || String(targetNumericId),
+                action: 'iam:business_role_assign',
+                decision: 'ALLOW',
+                diff_before: { role: targetUser.role },
+                diff_after: { role: sanitizedRole, target_email: targetUser.email },
+                ip_address: ipAddress,
+                user_agent: userAgent
+            });
+            return { success: true, id: targetNumericId, role: sanitizedRole };
+        });
+        return res.status(200).json(result);
+    } catch (err) {
+        if (err instanceof iamService.ZtaSecurityError) {
+            return res.status(err.statusCode).json({ error: err.message, code: err.code });
+        }
+        console.error('[Users] PUT /api/users/:id/role error:', err);
+        return res.status(500).json({ error: '業務ロールの更新に失敗しました。' });
+    }
 });
 
 app.get('/api/users/:id/avatar', requireAuthAllowLocked, (req, res) => {
@@ -3257,7 +3561,7 @@ app.post('/api/invitations', requireAuth, (req, res) => {
     const allowed = req.user.allowed_actions || [];
     const isAuthorized = allowed.includes('*') || allowed.includes('action:manage_users') || allowed.includes('action:invite_users');
     if (!isAuthorized) {
-        auditDb.logEvent({
+        safeAuditLog({
             userId: req.user.id,
             userEmail: req.user.email,
             eventType: 'permission_denied',
@@ -3277,7 +3581,7 @@ app.post('/api/invitations', requireAuth, (req, res) => {
         
         db.run("INSERT INTO invitations (email, invited_by) VALUES (?, ?)", [email, req.user.id], function(err) {
             if (err) {
-                auditDb.logEvent({
+                safeAuditLog({
                     userId: req.user.id,
                     userEmail: req.user.email,
                     eventType: 'user_invited',
@@ -3290,7 +3594,7 @@ app.post('/api/invitations', requireAuth, (req, res) => {
             }
             
             // 成功を監査ログに記録
-            auditDb.logEvent({
+            safeAuditLog({
                 userId: req.user.id,
                 userEmail: req.user.email,
                 eventType: 'user_invited',
@@ -3309,7 +3613,7 @@ app.delete('/api/invitations/:email', requirePermission('action:manage_users'), 
     const { email } = req.params;
     db.run("DELETE FROM invitations WHERE email = ?", [email], function(err) {
         if (err) {
-            auditDb.logEvent({
+            safeAuditLog({
                 userId: req.user.id,
                 userEmail: req.user.email,
                 eventType: 'invitation_deleted',
@@ -3322,7 +3626,7 @@ app.delete('/api/invitations/:email', requirePermission('action:manage_users'), 
         }
         
         // 成功を監査ログに記録
-        auditDb.logEvent({
+        safeAuditLog({
             userId: req.user.id,
             userEmail: req.user.email,
             eventType: 'invitation_deleted',
@@ -3353,7 +3657,7 @@ app.delete('/api/users/:id', requirePermission('action:manage_users'), (req, res
         const proceedToDelete = () => {
             db.run("DELETE FROM users WHERE id = ?", [targetId], function(err) {
                 if (err) {
-                    auditDb.logEvent({
+                    safeAuditLog({
                         userId: req.user.id,
                         userEmail: req.user.email,
                         eventType: 'user_deleted',
@@ -3366,7 +3670,7 @@ app.delete('/api/users/:id', requirePermission('action:manage_users'), (req, res
                 }
                 
                 // 成功を監査ログに記録
-                auditDb.logEvent({
+                safeAuditLog({
                     userId: req.user.id,
                     userEmail: req.user.email,
                     eventType: 'user_deleted',
@@ -3402,14 +3706,27 @@ app.delete('/api/users/:id', requirePermission('action:manage_users'), (req, res
     });
 });
 
-// Security Audit Logs: Fetch logs (Admin only)
-app.get('/api/security-logs', requireAuth, requirePermission('action:manage_system_settings'), async (req, res) => {
+// M-25: Security Audit Logs — delegate to Chapter 6 role-scoped & PII-masked auditService (no cross-tenant plaintext email dump)
+app.get('/api/security-logs', requireAuth, async (req, res) => {
     try {
-        const logs = await auditDb.getLogs(500);
-        res.json(logs);
+        const authCtx = {
+            tenantId: req.user.tenant_id || db.DEFAULT_TENANT_ID,
+            workspaceId: req.user.workspace_id || null,
+            actorId: req.user.user_uuid || String(req.user.id),
+            actorRole: 'user',
+            assumedRole: req.activeRole || req.user.assumed_role || null,
+            roleSessionId: req.user.role_session_id || null
+        };
+        const result = await auditService.queryAuditLogs(authCtx, {
+            limit: Math.min(Number(req.query.limit) || 100, 200)
+        }, db.dbType === 'sqlite' ? { sqliteDb: db } : {});
+        return res.json(result.logs || []);
     } catch (error) {
-        console.error("Failed to fetch security logs:", error);
-        res.status(500).json({ error: 'Failed to fetch security logs' });
+        if (error instanceof auditService.AuditScopeForbiddenError) {
+            return res.status(403).json({ error: error.code, message: error.message });
+        }
+        console.error('Failed to fetch security logs:', error.message);
+        return res.status(500).json({ error: 'Failed to fetch security logs' });
     }
 });
 
@@ -3556,7 +3873,11 @@ app.get('/api/gemini/models', requireAuth, async (req, res, next) => {
             claudeModels: claudeModelsList,
             isConfigured: false,
             isClaudeConfigured: !!claudeApiKey,
-            warning: "Using fallback model list"
+            fallbackUsed: true,
+            warning: "Using fallback model list",
+            errorDetail: error?.status
+                ? `Gemini API エラー (HTTP ${error.status}): API キーが無効または期限切れの可能性があります`
+                : `Gemini API 接続エラー: ${error?.message || 'Unknown error'}`
         });
     }
 });
@@ -3607,7 +3928,7 @@ app.get('/api/gemini/job/:jobId', requireAuth, (req, res) => {
     }
     // ZTAジョブ盗み見防止: ジョブの所有者であることを検証
     if (job.googleId && job.googleId !== req.user.googleId) {
-        auditDb.logEvent({
+        safeAuditLog({
             userId: req.user.id,
             userEmail: req.user.email,
             eventType: 'permission_denied',
@@ -3795,7 +4116,7 @@ app.post('/api/avatar/generate', requireAuth, async (req, res) => {
         });
 
         // Step 4: Record Security Audit Log
-        auditDb.logEvent({
+        safeAuditLog({
             userId: userId,
             userEmail: userEmail,
             eventType: 'avatar_generation',
@@ -3810,7 +4131,7 @@ app.post('/api/avatar/generate', requireAuth, async (req, res) => {
 
     } catch (err) {
         console.error("[AvatarGenerator] Error generating avatar:", err);
-        auditDb.logEvent({
+        safeAuditLog({
             userId: userId,
             userEmail: userEmail,
             eventType: 'avatar_generation',
@@ -3837,7 +4158,7 @@ app.post('/api/gemini', requireAuth, async (req, res) => {
         const hasGeminiAccess = allowedWidgets.includes('*') || allowedWidgets.includes('app:gemini');
 
         if (!hasGeminiAccess && !isAvatarCreation) {
-            auditDb.logEvent({
+            safeAuditLog({
                 userId: req.user.id,
                 userEmail: req.user.email,
                 eventType: 'permission_denied',
@@ -3933,7 +4254,7 @@ app.post('/api/gemini', requireAuth, async (req, res) => {
             const targetFolderId = config?.targetRagFolderId;
             const hasRagAccess = allowedWidgets.includes('*') || (targetFolderId && allowedWidgets.includes(`rag:${targetFolderId}`));
             if (!hasRagAccess) {
-                auditDb.logEvent({
+                safeAuditLog({
                     userId: req.user.id,
                     userEmail: req.user.email,
                     eventType: 'permission_denied',
@@ -5420,7 +5741,7 @@ app.get('/api/fs/list', requireAuth, (req, res, next) => {
     const allowedWidgets = req.user.allowed_widgets || [];
     const hasAccess = allowedWidgets.includes('*') || allowedWidgets.includes('app:browser') || allowedWidgets.includes('app:finder');
     if (!hasAccess) {
-        auditDb.logEvent({
+        safeAuditLog({
             userId: req.user.id,
             userEmail: req.user.email,
             eventType: 'permission_denied',
@@ -5433,20 +5754,32 @@ app.get('/api/fs/list', requireAuth, (req, res, next) => {
     }
     next();
 }, async (req, res) => {
-    const { path: dirPath } = req.query;
-    // Default to user's home directory if no path provided
-    const targetPath = dirPath || require('os').homedir();
+    // M-33: Restrict /api/fs/list strictly to an allowlisted sandbox root via realpathSync (no arbitrary FS enumeration)
+    const fsPromises = require('fs').promises;
+    const allowedRoot = fs.realpathSync(
+        process.env.EA_FS_ALLOWED_ROOT || path.resolve(__dirname, '../data')
+    );
+    const requestedPath = req.query.path ? String(req.query.path) : allowedRoot;
+
+    let resolvedTarget;
+    try {
+        resolvedTarget = fs.realpathSync(path.resolve(allowedRoot, requestedPath));
+    } catch (_) {
+        return res.status(404).json({ error: 'Directory not found' });
+    }
+    if (resolvedTarget !== allowedRoot && !resolvedTarget.startsWith(allowedRoot + path.sep)) {
+        return res.status(403).json({
+            error: '許可されたディレクトリ範囲外の参照は禁止されています。',
+            code: 'FS_PATH_TRAVERSAL_BLOCKED'
+        });
+    }
 
     try {
-        const fs = require('fs').promises;
-        const path = require('path');
-
-        const entries = await fs.readdir(targetPath, { withFileTypes: true });
+        const entries = await fsPromises.readdir(resolvedTarget, { withFileTypes: true });
 
         const files = entries.map(entry => {
-            const fullPath = path.join(targetPath, entry.name);
+            const fullPath = path.join(resolvedTarget, entry.name);
             const isDirectory = entry.isDirectory();
-            // Simple mimeType estimation
             let mimeType = isDirectory ? 'application/vnd.google-apps.folder' : 'application/octet-stream';
             if (!isDirectory) {
                 if (entry.name.endsWith('.html')) mimeType = 'text/html';
@@ -5457,10 +5790,10 @@ app.get('/api/fs/list', requireAuth, (req, res, next) => {
             }
 
             return {
-                id: fullPath, // Use full path as ID for local files
+                id: path.relative(allowedRoot, fullPath),
                 name: entry.name,
                 mimeType: mimeType,
-                iconLink: null, // Frontend will handle default icons
+                iconLink: null,
                 thumbnailLink: null
             };
         });
@@ -5484,7 +5817,7 @@ async function getDriveClient(req, res) {
     }
 
     return new Promise((resolve) => {
-        jwt.verify(token, process.env.JWT_SECRET || 'secret', async (err, decoded) => {
+        jwt.verify(token, sessionService.getJwtSecret(), async (err, decoded) => {
             if (err) {
                 res.status(403).json({ error: 'Invalid token' });
                 resolve(null);
@@ -5665,7 +5998,7 @@ async function getCalendarClient(req, res, targetEmail = null) {
     }
 
     return new Promise((resolve) => {
-        jwt.verify(token, process.env.JWT_SECRET || 'secret', async (err, decoded) => {
+        jwt.verify(token, sessionService.getJwtSecret(), async (err, decoded) => {
             if (err) {
                 if (res) res.status(403).json({ error: 'Invalid token' });
                 resolve(null);
@@ -6244,27 +6577,25 @@ app.use('/plugin-proxy/:widgetId', requireAuth, async (req, res) => {
         const subPath = req.url || '/';
         const upstreamUrl = `${pluginInfo.serviceUrl.replace(/\/$/, '')}${subPath}`;
 
-        let authHeader = req.headers.authorization;
-        if (!authHeader) {
-            const ephemeralToken = jwt.sign(
-                {
-                    sub: req.user.googleId || req.user.id,
-                    userId: req.user.id,
-                    email: req.user.email,
-                    name: req.user.name,
-                    aud: `app:${widgetId}`,
-                    widgetId,
-                    widget_level: effLevel,
-                    allowed_actions: req.user.allowed_actions || [],
-                    native_language: req.user.native_language || 'ja',
-                    role: req.user.role,
-                    type: 'agent_token'
-                },
-                process.env.JWT_SECRET || 'secret',
-                { expiresIn: '2m' }
-            );
-            authHeader = `Bearer ${ephemeralToken}`;
-        }
+        // M-34: Always discard incoming user Authorization header before forwarding to third-party plugin upstream;
+        // always mint a fresh minimal-scope ephemeral widget token instead.
+        const ephemeralToken = jwt.sign(
+            {
+                sub: req.user.user_uuid || String(req.user.id),
+                iss: 'ea-core',
+                userId: req.user.id,
+                aud: `app:${widgetId}`,
+                typ: 'agent_token',
+                widgetId,
+                widget_level: effLevel,
+                native_language: req.user.native_language || 'ja',
+                role: 'user',
+                type: 'agent_token'
+            },
+            sessionService.getJwtSecret(),
+            { algorithm: 'HS256', expiresIn: '2m' }
+        );
+        const authHeader = `Bearer ${ephemeralToken}`;
 
         const forwardHeaders = {
             authorization: authHeader,
@@ -6330,30 +6661,13 @@ app.use((req, res, next) => {
             return res.status(500).send('Error loading application. Please ensure the frontend has been built.');
         }
 
-        // Get the Client ID from DB or Env, falling back to empty string
-        const clientId = await db.getSetting('GOOGLE_CLIENT_ID') || process.env.VITE_GOOGLE_CLIENT_ID || '';
-        const apiUrl = process.env.VITE_API_URL || '';
-        const gaMeasurementId = process.env.VITE_GA_MEASUREMENT_ID || '';
-
-        // Prepare the environment object to inject
-        const envConfig = {
-            VITE_GOOGLE_CLIENT_ID: clientId,
-            VITE_API_URL: apiUrl,
-            VITE_GA_MEASUREMENT_ID: gaMeasurementId
-        };
-
-        // Inject the configuration into the <head> of index.html
-        const injectedData = data.replace(
-            '<head>',
-            `<head><script>window.ENV = ${JSON.stringify(envConfig)};</script>`
-        );
-
+        // R-1: 未使用のインライン <script>window.ENV=...</script> 注入を廃止し、親画面 CSP (script-src 'self') 違反を解消
         // Set headers to prevent aggressive caching of index.html by browsers (especially Safari)
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
 
-        res.send(injectedData);
+        res.send(data);
     });
 });
 
@@ -6361,6 +6675,11 @@ const server = app.listen(port, () => {
     console.log(`Server running at http://localhost:${port}`);
     console.log("Gemini API endpoint configured with @google/genai");
 });
+
+// R-U4: 期限切れのロールセッション・JIT リースを定期スイープし role:expired / jit:expired 監査を記録
+setInterval(() => {
+    changeRoleService.expireStaleSessionsAndLeases(db.DEFAULT_TENANT_ID).catch(() => {});
+}, 60_000).unref();
 
 // Gemini 3.8 Multimodal Live API WebSocket Proxy
 const { setupGeminiLiveWebSocket } = require('./routes/geminiLive.cjs');

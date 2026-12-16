@@ -1,8 +1,17 @@
 import React, { useState, useEffect } from 'react';
 import { format } from 'date-fns';
 import pkg from '../../package.json';
+import ChangeRoleSwitcher from './ChangeRoleSwitcher';
 
-const MenuBar = ({ onLogout, onOpenSettings, notifications = [], onNotificationClick }) => {
+const MenuBar = ({
+    user,
+    onRoleChanged,
+    onLogout,
+    onOpenSettings,
+    onOpenAuditConsole,
+    notifications = [],
+    onNotificationClick
+}) => {
     const [time, setTime] = useState(new Date());
     const [appleMenuOpen, setAppleMenuOpen] = useState(false);
     const [notificationMenuOpen, setNotificationMenuOpen] = useState(false);
@@ -31,9 +40,6 @@ const MenuBar = ({ onLogout, onOpenSettings, notifications = [], onNotificationC
             left: 0,
             right: 0,
             height: '28px',
-            backgroundColor: 'rgba(255, 255, 255, 0.3)',
-            backdropFilter: 'blur(20px)',
-            WebkitBackdropFilter: 'blur(20px)',
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
@@ -41,11 +47,24 @@ const MenuBar = ({ onLogout, onOpenSettings, notifications = [], onNotificationC
             fontSize: '13px',
             fontWeight: '500',
             color: '#fff',
-            boxShadow: '0 1px 5px rgba(0,0,0,0.1)',
             zIndex: 9999,
             userSelect: 'none',
             whiteSpace: 'nowrap'
         }}>
+            {/* Separate backdrop-filter layer so fixed modals inside ChangeRoleSwitcher are not trapped in a 28px containing block */}
+            <div
+                aria-hidden="true"
+                style={{
+                    position: 'absolute',
+                    inset: 0,
+                    backgroundColor: 'rgba(255, 255, 255, 0.3)',
+                    backdropFilter: 'blur(20px)',
+                    WebkitBackdropFilter: 'blur(20px)',
+                    boxShadow: '0 1px 5px rgba(0,0,0,0.1)',
+                    pointerEvents: 'none',
+                    zIndex: -1
+                }}
+            />
             <div style={{ display: 'flex', gap: '16px', alignItems: 'center', minWidth: 0 }}>
                 <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
                     <button
@@ -106,6 +125,16 @@ const MenuBar = ({ onLogout, onOpenSettings, notifications = [], onNotificationC
                             >
                                 System Settings...
                             </div>
+                            <div
+                                className="px-4 py-1 hover:bg-blue-500 hover:text-white rounded cursor-pointer flex items-center gap-1.5"
+                                onClick={() => {
+                                    setAppleMenuOpen(false);
+                                    if (onOpenAuditConsole) onOpenAuditConsole();
+                                }}
+                            >
+                                <span>🛡️</span>
+                                <span>ZTA Audit Console...</span>
+                            </div>
                             <div className="h-[1px] bg-gray-300 my-1 mx-2"></div>
                             <div
                                 className="px-4 py-1 hover:bg-blue-500 hover:text-white rounded cursor-pointer"
@@ -126,9 +155,21 @@ const MenuBar = ({ onLogout, onOpenSettings, notifications = [], onNotificationC
                     <span>Help</span>
                 </div>
             </div>
-            <div style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
-                <span>🔋 100%</span>
-                <span>📶</span>
+            <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+                <div style={{ whiteSpace: 'normal' }} onClick={(e) => e.stopPropagation()}>
+                    <ChangeRoleSwitcher currentUser={user} onRoleChanged={onRoleChanged} />
+                </div>
+                <button
+                    type="button"
+                    onClick={() => onOpenAuditConsole && onOpenAuditConsole()}
+                    title="独立 ZTA 監査コンソールを開く"
+                    className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-950/45 hover:bg-indigo-900/70 text-white border border-white/20 text-[11px] font-semibold transition cursor-pointer"
+                >
+                    <span>🛡️</span>
+                    <span>監査</span>
+                </button>
+                <span className="hidden lg:inline">🔋 100%</span>
+                <span className="hidden lg:inline">📶</span>
 
                 {/* 🔔 Notification Center Icon */}
                 <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
@@ -249,7 +290,7 @@ const MenuBar = ({ onLogout, onOpenSettings, notifications = [], onNotificationC
                                                     border: '1px solid rgba(255, 255, 255, 0.1)'
                                                 }}
                                                 onError={(e) => {
-                                                    e.target.src = `https://api.dicebear.com/7.x/initials/svg?seed=${n.senderName}`;
+                                                    e.target.src = `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(n.senderName || 'User')}`;
                                                 }}
                                             />
                                             <div style={{ flex: 1, minWidth: 0 }}>

@@ -21,7 +21,7 @@ const clampWindowToViewport = (w) => {
   return { ...w, x, y, width, height };
 };
 
-const Desktop = ({ user, onLogout, config }) => {
+const Desktop = ({ user, onLogout, config, onRoleChanged }) => {
   const [windows, setWindows] = useState([]);
   const [customSkills, setCustomSkills] = useState([]);
   const saveTimeoutRef = useRef(null);
@@ -75,7 +75,7 @@ const Desktop = ({ user, onLogout, config }) => {
             }
           }
         }
-      } catch (err) {
+      } catch {
         // バックグラウンドポーリングのエラーは静かに握りつぶす
       }
     };
@@ -222,6 +222,9 @@ const Desktop = ({ user, onLogout, config }) => {
       } else if (type === 'knowledge-base') {
         width = 900;
         height = 650;
+      } else if (type === 'audit-console') {
+        width = 1120;
+        height = 720;
       } else {
         // プラグインまたはその他アプリのデフォルト
         width = 800;
@@ -245,17 +248,15 @@ const Desktop = ({ user, onLogout, config }) => {
     });
   }, []);
 
-  const handleNotificationClick = (notificationOrSenderId, senderName, senderAvatar, pluginId = 'virtual-office', subView = 'dm-chat') => {
+  const handleNotificationClick = (notificationOrSenderId, senderName, _senderAvatar, pluginId = 'virtual-office', subView = 'dm-chat') => {
     let sId = notificationOrSenderId;
     let sName = senderName;
-    let sAvatar = senderAvatar;
     let pId = pluginId;
     let sView = subView;
 
     if (typeof notificationOrSenderId === 'object' && notificationOrSenderId !== null) {
       sId = notificationOrSenderId.senderId;
       sName = notificationOrSenderId.senderName;
-      sAvatar = notificationOrSenderId.senderAvatar;
       pId = notificationOrSenderId.pluginId || 'virtual-office';
       sView = notificationOrSenderId.subView || 'dm-chat';
     }
@@ -294,6 +295,24 @@ const Desktop = ({ user, onLogout, config }) => {
     setWindows(prev => prev.map(w => w.id === id ? { ...w, ...updates } : w));
   }, []);
 
+  useEffect(() => {
+    const handleOpenAuditConsole = () => {
+      openWindow('audit-console', 'audit-console', 'ZTA 監査コンソール');
+    };
+    const handleEaOpenWindow = (evt) => {
+      const targetType = evt?.detail?.type;
+      if (!targetType) return;
+      const title = targetType === 'audit-console' ? 'ZTA 監査コンソール' : (evt?.detail?.title || targetType);
+      openWindow(evt?.detail?.id || targetType, targetType, title, evt?.detail?.props || {});
+    };
+    window.addEventListener('open-audit-console', handleOpenAuditConsole);
+    window.addEventListener('ea-open-window', handleEaOpenWindow);
+    return () => {
+      window.removeEventListener('open-audit-console', handleOpenAuditConsole);
+      window.removeEventListener('ea-open-window', handleEaOpenWindow);
+    };
+  }, [openWindow]);
+
   return (
     <div
       className="desktop"
@@ -315,8 +334,11 @@ const Desktop = ({ user, onLogout, config }) => {
       }}
     >
       <MenuBar 
+        user={user}
+        onRoleChanged={onRoleChanged}
         onLogout={onLogout} 
         onOpenSettings={() => openWindow('settings', 'settings', 'System Settings')}
+        onOpenAuditConsole={() => openWindow('audit-console', 'audit-console', 'ZTA 監査コンソール')}
         notifications={notifications} 
         onNotificationClick={handleNotificationClick} 
       />
@@ -433,6 +455,7 @@ const Desktop = ({ user, onLogout, config }) => {
             'mcp-chat': 'MCP Chat Client',
             'live-concierge': 'Live Concierge',
             settings: 'System Settings',
+            'audit-console': 'ZTA 監査コンソール',
             browser: 'Safari',
             'html-editor': 'HTML Editor'
           };

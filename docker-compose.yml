@@ -11,8 +11,12 @@ services:
     env_file:
       - server/development.env
     environment:
+      - NODE_ENV=development
       - PORT=8080
       - DB_TYPE=sqlite
+      - WEBAUTHN_RP_ID=localhost
+      - WEBAUTHN_EXPECTED_ORIGINS=http://localhost:8080
+      - ALLOWED_ORIGINS=http://localhost:8080
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
+import { privilegedFetch } from '../../../utils/privilegedFetch';
 
-const ZtaGatewayAuditSubTab = () => {
+const ZtaGatewayAuditSubTab = ({ user }) => {
     const [logs, setLogs] = useState([]);
     const [summary, setSummary] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -24,8 +25,8 @@ const ZtaGatewayAuditSubTab = () => {
         try {
             // Fetch logs & summary concurrently
             const [logsRes, summaryRes] = await Promise.all([
-                fetch('/api/zta/audit/logs?limit=200'),
-                fetch('/api/zta/audit/summary')
+                privilegedFetch('/api/zta/audit/logs?limit=200'),
+                privilegedFetch('/api/zta/audit/summary')
             ]);
 
             if (logsRes.ok) {
@@ -34,7 +35,10 @@ const ZtaGatewayAuditSubTab = () => {
                 setGatewayUrl(logsData.gatewayUrl || '');
                 setLogs(logsData.logs || []);
             } else {
+                const errData = await logsRes.json().catch(() => ({}));
                 setConnected(false);
+                setLogs([]);
+                setError(errData.message || errData.error || `ZTA Gateway 監査ログの取得に失敗しました (HTTP ${logsRes.status})`);
             }
 
             if (summaryRes.ok) {
@@ -51,7 +55,7 @@ const ZtaGatewayAuditSubTab = () => {
 
     useEffect(() => {
         fetchData();
-    }, []);
+    }, [user?.assumed_role, user?.role_session_id]);
 
     // Filter logic
     const filteredLogs = logs.filter(log => {
@@ -130,6 +134,11 @@ const ZtaGatewayAuditSubTab = () => {
             </div>
 
             {/* KPI Cards */}
+            {error && (
+                <div className="p-3 rounded-lg bg-rose-950/60 border border-rose-500/40 text-rose-200 text-xs font-semibold">
+                    🚫 {error}
+                </div>
+            )}
             <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
                 <div className="bg-slate-900 border border-slate-800 p-3.5 rounded-xl">
                     <span className="text-xs font-medium text-slate-400">総トランザクション数</span>

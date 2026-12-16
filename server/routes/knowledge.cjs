@@ -4,6 +4,7 @@ const { GoogleGenAI } = require('@google/genai');
 const llmAdapter = require('../services/llmAdapter.cjs');
 
 const router = express.Router();
+const { resolveModelName } = require('./knowledgeMcp.cjs');
 
 async function calculateTokens(content) {
     if (!content) return 0;
@@ -185,7 +186,7 @@ router.get('/:id', async (req, res) => {
 
 // POST: 新規記事の作成
 router.post('/', async (req, res) => {
-    const { title, content, tags, input_tokens, output_tokens, pod_id } = req.body;
+    const { title, content, tags, input_tokens, output_tokens, pod_id, model_name } = req.body;
     if (!title) return res.status(400).json({ error: 'Title is required' });
     
     // RBAC検証：指定されたPodへのアクセス権があるか
@@ -209,8 +210,8 @@ router.post('/', async (req, res) => {
     const tokenCount = finalInputTokens + finalOutputTokens;
     
     db.run(
-        "INSERT INTO knowledge_articles (title, content, tags, author_id, token_count, input_tokens, output_tokens, pod_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [title, content, tagsJson, authorId, tokenCount, finalInputTokens, finalOutputTokens, pod_id || null],
+        "INSERT INTO knowledge_articles (title, content, tags, author_id, token_count, input_tokens, output_tokens, pod_id, model_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [title, content, tagsJson, authorId, tokenCount, finalInputTokens, finalOutputTokens, pod_id || null, resolveModelName(model_name, content)],
         function (err) {
             if (err) {
                 console.error(err);
@@ -221,33 +222,55 @@ router.post('/', async (req, res) => {
     );
 });
 
-// PUT: 記事の更新
+// M-36: Knowledge Admin 判定ヘルパー（Change Role 必須・Standing Admin 禁止）
+function isKnowledgeAdminAssumed(user) {
+    return Boolean(user && ['knowledge-admin', 'knowledge-pdp-editor', 'pdp-admin', 'root-breakglass'].includes(user.assumed_role));
+}
+
+// PUT: 記事の更新（M-36: 既存記事の Pod 権限＆作成者本人照合による IDOR 防止）
 router.put('/:id', async (req, res) => {
-    const { title, content, tags, input_tokens, output_tokens, pod_id } = req.body;
+    const { title, content, tags, input_tokens, output_tokens, pod_id, model_name } = req.body;
     if (!title) return res.status(400).json({ error: 'Title is required' });
-    
-    // RBAC検証：指定されたPodへのアクセス権があるか
-    if (pod_id) {
-        const allowedPods = await getAllowedPodsForUser(req.user);
-        if (!allowedPods.includes('*') && !allowedPods.includes(pod_id)) {
-            return res.status(403).json({ error: '指定されたPodへのアクセス権限がありません。' });
+
+    const existing = await new Promise((resolve, reject) => {
+        db.get("SELECT id, author_id, pod_id FROM knowledge_articles WHERE id = ?", [req.params.id], (err, row) => {
+            if (err) reject(err);
+            else resolve(row || null);
+        });
+    }).catch(() => null);
+    if (!existing) return res.status(404).json({ error: 'Article not found' });
+
+    const allowedPods = await getAllowedPodsForUser(req.user);
+    const isKnowAdmin = isKnowledgeAdminAssumed(req.user);
+    const isAuthor = req.user && existing.author_id !== null && String(existing.author_id) === String(req.user.id);
+
+    if (!isKnowAdmin) {
+        if (existing.pod_id && !allowedPods.includes('*') && !allowedPods.includes(existing.pod_id)) {
+            return res.status(403).json({ error: '対象記事のPodへのアクセス権限がありません。', code: 'KNOWLEDGE_IDOR_BLOCKED' });
+        }
+        if (!isAuthor) {
+            return res.status(403).json({ error: '他ユーザーの作成した記事を更新する権限がありません。', code: 'KNOWLEDGE_IDOR_BLOCKED' });
         }
     }
-    
+
+    // RBAC検証：移動先のPodへのアクセス権があるか
+    if (pod_id && !isKnowAdmin && !allowedPods.includes('*') && !allowedPods.includes(pod_id)) {
+        return res.status(403).json({ error: '指定されたPodへのアクセス権限がありません。' });
+    }
+
     const tagsJson = JSON.stringify(tags || []);
-    
+
     let finalInputTokens = input_tokens || 0;
     let finalOutputTokens = output_tokens;
-    
-    // Calculate token count asynchronously if not provided
+
     if (finalOutputTokens === undefined || finalOutputTokens === null) {
         finalOutputTokens = await calculateTokens(content);
     }
     const tokenCount = finalInputTokens + finalOutputTokens;
-    
+
     db.run(
-        "UPDATE knowledge_articles SET title = ?, content = ?, tags = ?, token_count = ?, input_tokens = ?, output_tokens = ?, pod_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-        [title, content, tagsJson, tokenCount, finalInputTokens, finalOutputTokens, pod_id || null, req.params.id],
+        "UPDATE knowledge_articles SET title = ?, content = ?, tags = ?, token_count = ?, input_tokens = ?, output_tokens = ?, pod_id = ?, model_name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        [title, content, tagsJson, tokenCount, finalInputTokens, finalOutputTokens, pod_id || null, resolveModelName(model_name, content), req.params.id],
         function (err) {
             if (err) return res.status(500).json({ error: 'Database error' });
             if (this.changes === 0) return res.status(404).json({ error: 'Article not found' });
@@ -256,8 +279,28 @@ router.put('/:id', async (req, res) => {
     );
 });
 
-// DELETE: 記事の削除
-router.delete('/:id', (req, res) => {
+// DELETE: 記事の削除（M-36: 既存記事の Pod 権限＆作成者本人照合による IDOR 防止）
+router.delete('/:id', async (req, res) => {
+    const existing = await new Promise((resolve, reject) => {
+        db.get("SELECT id, author_id, pod_id FROM knowledge_articles WHERE id = ?", [req.params.id], (err, row) => {
+            if (err) reject(err);
+            else resolve(row || null);
+        });
+    }).catch(() => null);
+    if (!existing) return res.status(404).json({ error: 'Article not found' });
+
+    const isKnowAdmin = isKnowledgeAdminAssumed(req.user);
+    const isAuthor = req.user && existing.author_id !== null && String(existing.author_id) === String(req.user.id);
+    if (!isKnowAdmin) {
+        const allowedPods = await getAllowedPodsForUser(req.user);
+        if (existing.pod_id && !allowedPods.includes('*') && !allowedPods.includes(existing.pod_id)) {
+            return res.status(403).json({ error: '対象記事のPodへのアクセス権限がありません。', code: 'KNOWLEDGE_IDOR_BLOCKED' });
+        }
+        if (!isAuthor) {
+            return res.status(403).json({ error: '他ユーザーの作成した記事を削除する権限がありません。', code: 'KNOWLEDGE_IDOR_BLOCKED' });
+        }
+    }
+
     db.run("DELETE FROM knowledge_articles WHERE id = ?", [req.params.id], function (err) {
         if (err) return res.status(500).json({ error: 'Database error' });
         if (this.changes === 0) return res.status(404).json({ error: 'Article not found' });
@@ -265,8 +308,14 @@ router.delete('/:id', (req, res) => {
     });
 });
 
-// GET /export: 全ナレッジベース記事の JSON エクスポート
+// GET /export: 全ナレッジベース記事の JSON エクスポート（M-36: knowledge-admin Change Role 必須）
 router.get('/export/download', async (req, res) => {
+    if (!isKnowledgeAdminAssumed(req.user)) {
+        return res.status(403).json({
+            error: 'ナレッジベースの全件エクスポートには knowledge-admin の Change Role が必要です。',
+            code: 'KNOWLEDGE_ADMIN_REQUIRED'
+        });
+    }
     db.all("SELECT * FROM knowledge_articles ORDER BY id ASC", [], (err, rows) => {
         if (err) {
             console.error("Export error:", err);
@@ -289,8 +338,14 @@ router.get('/export/download', async (req, res) => {
     });
 });
 
-// POST /import: ナレッジベース記事の JSON インポート
+// POST /import: ナレッジベース記事の JSON インポート（M-36: knowledge-admin Change Role 必須）
 router.post('/import/upload', async (req, res) => {
+    if (!isKnowledgeAdminAssumed(req.user)) {
+        return res.status(403).json({
+            error: 'ナレッジベースの一括インポートには knowledge-admin の Change Role が必要です。',
+            code: 'KNOWLEDGE_ADMIN_REQUIRED'
+        });
+    }
     const { articles } = req.body;
     if (!articles || !Array.isArray(articles)) {
         return res.status(400).json({ error: 'Invalid import package format. Array of articles is required.' });
@@ -300,7 +355,7 @@ router.post('/import/upload', async (req, res) => {
     let importedCount = 0;
     let errorsCount = 0;
 
-    const stmt = db.prepare("INSERT INTO knowledge_articles (title, content, tags, author_id, token_count, input_tokens, output_tokens, pod_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    const stmt = db.prepare("INSERT INTO knowledge_articles (title, content, tags, author_id, token_count, input_tokens, output_tokens, pod_id, model_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
 
     db.serialize(() => {
         db.run("BEGIN TRANSACTION");
@@ -313,7 +368,7 @@ router.post('/import/upload', async (req, res) => {
             const outputTokens = art.output_tokens || 0;
 
             stmt.run(
-                [art.title, art.content || '', tagsJson, authorId, tokenCount, inputTokens, outputTokens, art.pod_id || null],
+                [art.title, art.content || '', tagsJson, authorId, tokenCount, inputTokens, outputTokens, art.pod_id || null, resolveModelName(art.model_name, art.content || '')],
                 (err) => {
                     if (err) {
                         console.error("Import single row error:", err);
