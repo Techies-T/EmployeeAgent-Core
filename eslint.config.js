@@ -42,4 +42,10 @@ export default defineConfig([
       'no-use-before-define': ['warn', { "functions": false, "classes": true, "variables": true }]
     },
   },
+  {
+    files: ['src/**/*.{js,jsx}'],
+    rules: {
+      'no-undef': 'error',
+    },
+  },
 ])

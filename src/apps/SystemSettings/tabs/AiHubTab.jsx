@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const AI_WIDGET_DEFINITIONS = [
