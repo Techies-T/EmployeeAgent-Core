@@ -309,7 +309,11 @@ const PluginHostFrame = ({
                     src={resolvedSrc}
                     title={title}
                     className="w-full h-full border-0"
-                    sandbox="allow-scripts allow-forms"
+                    sandbox={
+                        typeof resolvedSrc === 'string' && resolvedSrc.startsWith('/plugins/')
+                            ? 'allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox'
+                            : 'allow-scripts allow-forms'
+                    }
                     referrerPolicy="no-referrer"
                     onLoad={() => {
                         setIsLoading(false);
