@@ -232,7 +232,8 @@ const Gemini = ({ user: initialUser, capabilities = [], onOpen, initialBriefingR
                 if (data.googleDriveRagFolders) {
                     setRagFolders(data.googleDriveRagFolders);
                 }
-                if (data.aiProvider) setAiProvider(data.aiProvider);
+                const effectiveChatProvider = data.chatAiProvider || data.aiProvider;
+                if (effectiveChatProvider) setAiProvider(effectiveChatProvider);
                 if (data.isGeminiConfigured !== undefined) setIsGeminiConfigured(data.isGeminiConfigured);
                 if (data.isClaudeConfigured !== undefined) setIsClaudeConfigured(data.isClaudeConfigured);
                 if (data.geminiModel) setDefaultGeminiModel(data.geminiModel);
@@ -264,6 +265,19 @@ const Gemini = ({ user: initialUser, capabilities = [], onOpen, initialBriefingR
         };
         fetchConfig();
 
+        const handleRoutingUpdated = (e) => {
+            const detail = e?.detail || {};
+            if (detail.widgetId === 'gemini') {
+                if (detail.provider) setAiProvider(detail.provider);
+                if (detail.provider === 'claude' && detail.model) {
+                    setDefaultClaudeModel(detail.model);
+                } else if (detail.provider === 'gemini' && detail.model) {
+                    setDefaultGeminiModel(detail.model);
+                }
+            }
+        };
+        window.addEventListener('ea-ai-routing-updated', handleRoutingUpdated);
+
         // Load local query history
         try {
             const savedHistory = localStorage.getItem('rag_query_history');
@@ -273,6 +287,10 @@ const Gemini = ({ user: initialUser, capabilities = [], onOpen, initialBriefingR
         } catch (e) {
             console.error("Failed to load local query history", e);
         }
+
+        return () => {
+            window.removeEventListener('ea-ai-routing-updated', handleRoutingUpdated);
+        };
     }, []);
 
     // Fetch popular queries when mode changes

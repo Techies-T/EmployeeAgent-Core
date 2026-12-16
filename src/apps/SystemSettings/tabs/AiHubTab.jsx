@@ -161,6 +161,9 @@ const AiHubTab = ({
             } else if (widgetId === 'deep-research' && modelName && handleResearchModelChange) {
                 handleResearchModelChange(modelName);
             }
+            window.dispatchEvent(new CustomEvent('ea-ai-routing-updated', {
+                detail: { widgetId, provider, model: modelName }
+            }));
         } catch (err) {
             setRoutingMap(prev => ({ ...prev, [widgetId]: prevProvider }));
             setRoutingError(err.message || 'AI ルーティング保存に失敗しました');
