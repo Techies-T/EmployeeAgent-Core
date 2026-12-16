@@ -17,13 +17,18 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
     const [isAvatarModalOpen, setIsAvatarModalOpen] = useState(false);
     const [userLang, setUserLang] = useState(user?.native_language || 'ja');
 
-    // ZTA Assumeable Roles 管理パネル (U-01 / U-34)
+    // ZTA Assumeable Roles ＆ Permission Boundary 管理パネル (U-01 / U-34)
     const [iamRolesCatalog, setIamRolesCatalog] = useState([]);
+    const [boundariesCatalog, setBoundariesCatalog] = useState([]);
+    const [assumeableRolesByUuid, setAssumeableRolesByUuid] = useState({});
     const [selectedTargetUuid, setSelectedTargetUuid] = useState('');
     const [targetAssumeableRoles, setTargetAssumeableRoles] = useState([]);
     const [assignRoleId, setAssignRoleId] = useState('');
     const [assignApprovalId, setAssignApprovalId] = useState('');
     const [assignReason, setAssignReason] = useState('');
+    const [boundaryToSet, setBoundaryToSet] = useState('');
+    const [boundaryApprovalId, setBoundaryApprovalId] = useState('');
+    const [boundaryReason, setBoundaryReason] = useState('');
     const [iamPanelStatus, setIamPanelStatus] = useState(null);
     const [iamPanelError, setIamPanelError] = useState(null);
     const [pendingReauth, setPendingReauth] = useState(null);
@@ -117,7 +122,9 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
             const res = await privilegedFetch(`/api/iam/users/${encodeURIComponent(targetUuid)}/assumeable-roles`);
             if (res.ok) {
                 const data = await res.json();
-                setTargetAssumeableRoles(Array.isArray(data.assumeable_roles) ? data.assumeable_roles : []);
+                const roles = Array.isArray(data.assumeable_roles) ? data.assumeable_roles : [];
+                setTargetAssumeableRoles(roles);
+                setAssumeableRolesByUuid((prev) => ({ ...prev, [targetUuid]: roles }));
             }
         } catch (e) { console.error(e); }
     }, []);
@@ -135,16 +142,85 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                         const list = Array.isArray(d.roles) ? d.roles : Object.values(d.roles);
                         setIamRolesCatalog(list);
                     }
+                    if (d?.boundaries) {
+                        const bList = Array.isArray(d.boundaries) ? d.boundaries : Object.values(d.boundaries);
+                        setBoundariesCatalog(bList);
+                    }
                 })
                 .catch(() => {});
         }
     }, [user?.assumed_role, user?.role_session_id]);
 
     useEffect(() => {
+        if (!canManageIamRoles || usersList.length === 0) return;
+        let cancelled = false;
+        const targets = usersList.filter((u) => u.user_uuid);
+        Promise.all(
+            targets.map(async (u) => {
+                try {
+                    const res = await privilegedFetch(`/api/iam/users/${encodeURIComponent(u.user_uuid)}/assumeable-roles`);
+                    if (!res.ok) return [u.user_uuid, []];
+                    const data = await res.json();
+                    return [u.user_uuid, Array.isArray(data.assumeable_roles) ? data.assumeable_roles : []];
+                } catch {
+                    return [u.user_uuid, []];
+                }
+            })
+        ).then((entries) => {
+            if (cancelled) return;
+            setAssumeableRolesByUuid(Object.fromEntries(entries));
+        });
+        return () => { cancelled = true; };
+    }, [usersList, canManageIamRoles, user?.assumed_role, user?.role_session_id]);
+
+    useEffect(() => {
         if (selectedTargetUuid && canManageIamRoles) {
             fetchTargetAssumeableRoles(selectedTargetUuid);
+            const targetUser = usersList.find((u) => u.user_uuid === selectedTargetUuid);
+            setBoundaryToSet(targetUser?.permission_boundary || 'standard-user-boundary');
+        } else {
+            setBoundaryToSet('');
         }
-    }, [selectedTargetUuid, canManageIamRoles, fetchTargetAssumeableRoles, user?.assumed_role, user?.role_session_id]);
+    }, [selectedTargetUuid, canManageIamRoles, fetchTargetAssumeableRoles, usersList, user?.assumed_role, user?.role_session_id]);
+
+    const handleUpdatePermissionBoundary = (e) => {
+        e.preventDefault();
+        setIamPanelError(null);
+        setIamPanelStatus(null);
+        if (!selectedTargetUuid || !boundaryToSet) {
+            setIamPanelError('対象ユーザーと変更先の Permission Boundary を選択してください。');
+            return;
+        }
+        setPendingReauth({
+            context: {
+                tenant_id: user?.tenant_id || null,
+                workspace_id: null,
+                actor_id: user?.user_uuid || user?.id || null,
+                intent: 'iam_boundary_update',
+                target_role_or_lease_id: `${selectedTargetUuid}:${boundaryToSet}`,
+                grantee_user_id: selectedTargetUuid,
+                require_device_bound: user?.operation_mode === 'enterprise_strict'
+            },
+            executeFn: async (reauthProof) => {
+                const res = await privilegedFetch(`/api/iam/users/${encodeURIComponent(selectedTargetUuid)}/permission-boundary`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        boundary_id: boundaryToSet,
+                        approval_id: boundaryApprovalId.trim() || undefined,
+                        reason: boundaryReason.trim() || `Update permission boundary to ${boundaryToSet}`,
+                        reauth_proof: reauthProof
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.message || data.error || 'Permission Boundary の変更に失敗しました');
+                setBoundaryApprovalId('');
+                setBoundaryReason('');
+                setIamPanelStatus(`Permission Boundary を ${data.permission_boundary || boundaryToSet} へ変更しました。`);
+                await fetchUsersList();
+            }
+        });
+    };
 
     const handleAssignAssumeableRole = (e) => {
         e.preventDefault();
@@ -433,17 +509,17 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                                                     <select
                                                         value={u.native_language || 'ja'}
                                                         onChange={(e) => handleUserLanguageChange(u.id, e.target.value)}
-                                                        className="bg-black/40 text-[11px] font-semibold border border-white/10 rounded px-1.5 py-0.5 text-gray-200 outline-none hover:border-indigo-400 cursor-pointer"
+                                                        className="bg-white text-[11px] font-semibold border border-slate-300 rounded px-1.5 py-0.5 text-slate-800 outline-none hover:border-indigo-400 cursor-pointer"
                                                         title="母語を変更"
                                                     >
                                                         {LANGUAGES.map(l => (
-                                                            <option key={l.code} value={l.code} className="bg-gray-800 text-white">
+                                                            <option key={l.code} value={l.code}>
                                                                 {l.flag} {l.label}
                                                             </option>
                                                         ))}
                                                     </select>
                                                 ) : (
-                                                    <span className="text-[11px] px-1.5 py-0.5 rounded bg-white/10 border border-white/10 text-gray-300 font-medium inline-flex items-center gap-1">
+                                                    <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-700 font-medium inline-flex items-center gap-1">
                                                         {LANGUAGES.find(l => l.code === (u.native_language || 'ja'))?.flag} {LANGUAGES.find(l => l.code === (u.native_language || 'ja'))?.label}
                                                     </span>
                                                 )}
@@ -452,6 +528,28 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                                             {u.user_uuid && (
                                                 <div className="text-[10px] font-mono opacity-50 select-all">UUID: {u.user_uuid}</div>
                                             )}
+                                            <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                                                <span className="px-2 py-0.5 text-[10px] font-mono font-semibold rounded bg-amber-50 text-amber-900 border border-amber-300">
+                                                    上限: {u.permission_boundary || 'standard-user-boundary'}
+                                                </span>
+                                                {canManageIamRoles && u.user_uuid && (
+                                                    (assumeableRolesByUuid[u.user_uuid]?.length || 0) > 0 ? (
+                                                        assumeableRolesByUuid[u.user_uuid].map((ar) => (
+                                                            <span
+                                                                key={ar.assignment_id || ar.role_id}
+                                                                className="px-2 py-0.5 text-[10px] font-mono font-semibold rounded bg-indigo-50 text-indigo-900 border border-indigo-300"
+                                                                title="Change Role で昇格可能な管理ロール"
+                                                            >
+                                                                {ar.role_id}
+                                                            </span>
+                                                        ))
+                                                    ) : (
+                                                        <span className="px-2 py-0.5 text-[10px] rounded bg-slate-100 text-slate-600 border border-slate-200">
+                                                            管理ロールなし（一般ユーザー）
+                                                        </span>
+                                                    )
+                                                )}
+                                            </div>
                                         </div>
                                     </div>
                                     <div className="flex flex-col gap-2 w-72">
@@ -462,10 +560,10 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                                                     const roleInfo = rbacPolicies?.[roleKey] || { name: roleKey };
                                                     const isProtectedAdmin = roleKey === 'admin' && (u.email === user.email || usersList.filter(us => (us.role||'').includes('admin')).length === 1);
                                                     return (
-                                                        <span key={roleKey} className="px-2.5 py-1 text-xs font-medium rounded-full bg-blue-500/10 text-blue-300 border border-blue-500/20 flex items-center gap-1.5 shadow-sm">
+                                                        <span key={roleKey} className="px-2.5 py-1 text-xs font-medium rounded-full bg-blue-50 text-blue-800 border border-blue-200 flex items-center gap-1.5 shadow-sm">
                                                             {roleInfo.name || roleKey}
                                                             {hasAction('action:manage_roles') && !isProtectedAdmin && (
-                                                                <button onClick={() => handleRemoveRole(u, roleKey)} className="hover:text-red-400 opacity-60 hover:opacity-100 transition-opacity flex items-center justify-center rounded-full w-4 h-4 hover:bg-red-500/20">
+                                                                <button onClick={() => handleRemoveRole(u, roleKey)} className="hover:text-rose-700 opacity-70 hover:opacity-100 transition-opacity flex items-center justify-center rounded-full w-4 h-4 hover:bg-rose-100">
                                                                     ✕
                                                                 </button>
                                                             )}
@@ -479,10 +577,9 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                                                 <select 
                                                     value={selectedRolesToAdd[u.id] || ''} 
                                                     onChange={(e) => setSelectedRolesToAdd({...selectedRolesToAdd, [u.id]: e.target.value})}
-                                                    className="flex-1 bg-black/20 text-xs border border-white/10 rounded-lg px-2.5 py-1.5 outline-none focus:border-blue-500/50 appearance-none"
-                                                    style={{ backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%23ffffff60'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M19 9l-7 7-7-7'%3E%3C/path%3E%3C/svg%3E")`, backgroundPosition: 'right 0.5rem center', backgroundRepeat: 'no-repeat', backgroundSize: '1em' }}
+                                                    className="flex-1 bg-white text-slate-800 text-xs border border-slate-300 rounded-lg px-2.5 py-1.5 outline-none focus:border-blue-500"
                                                 >
-                                                    <option value="" disabled>Select role to add...</option>
+                                                    <option value="" disabled>業務ロールを追加...</option>
                                                     {Object.keys(rbacPolicies || {})
                                                         .filter(k => !(u.role || 'user').split(',').map(r => r.trim()).includes(k))
                                                         .map(k => (
@@ -492,7 +589,7 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                                                 <button 
                                                     onClick={() => handleAddRole(u, selectedRolesToAdd[u.id])}
                                                     disabled={!selectedRolesToAdd[u.id]}
-                                                    className="text-xs bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-lg disabled:opacity-30 disabled:cursor-not-allowed transition-colors font-medium whitespace-nowrap"
+                                                    className="text-xs bg-slate-200 hover:bg-slate-300 text-slate-800 px-3 py-1.5 rounded-lg disabled:opacity-40 disabled:cursor-not-allowed transition-colors font-medium whitespace-nowrap"
                                                 >
                                                     Add
                                                 </button>
@@ -504,7 +601,7 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                                             <button
                                                 onClick={() => handleRemoveUser(u.id, u.email)}
                                                 disabled={u.email === user.email}
-                                                className="text-red-400 hover:text-red-300 disabled:opacity-30 text-sm"
+                                                className="text-rose-600 hover:text-rose-800 disabled:opacity-30 text-sm font-medium"
                                             >
                                                 Remove
                                             </button>
@@ -525,12 +622,12 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                                 </p>
                             </div>
                             {iamPanelStatus && (
-                                <div className="p-2.5 rounded-lg bg-emerald-500/20 border border-emerald-500/30 text-emerald-200 text-xs font-medium">
+                                <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs font-medium">
                                     {iamPanelStatus}
                                 </div>
                             )}
                             {iamPanelError && (
-                                <div className="p-2.5 rounded-lg bg-rose-500/20 border border-rose-500/30 text-rose-200 text-xs font-medium">
+                                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-300 text-rose-900 text-xs font-medium">
                                     {iamPanelError}
                                 </div>
                             )}
@@ -540,7 +637,7 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                                     <select
                                         value={selectedTargetUuid}
                                         onChange={(e) => setSelectedTargetUuid(e.target.value)}
-                                        className="w-full bg-black/30 border border-white/15 rounded-lg px-3 py-2 text-xs"
+                                        className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-2 text-xs"
                                     >
                                         <option value="">ユーザーを選択してください...</option>
                                         {usersList.filter((u) => u.user_uuid).map((u) => (
@@ -554,20 +651,20 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                                     <label className="block text-xs opacity-70 mb-1">現在の付与済み管理ロール</label>
                                     <div className="flex flex-wrap gap-1.5 min-h-[34px] items-center">
                                         {!selectedTargetUuid ? (
-                                            <span className="text-xs opacity-50">ユーザーを選択すると表示されます</span>
+                                            <span className="text-xs opacity-60">ユーザーを選択すると表示されます</span>
                                         ) : targetAssumeableRoles.length === 0 ? (
-                                            <span className="text-xs opacity-50">付与済み管理ロールなし</span>
+                                            <span className="text-xs opacity-60">付与済み管理ロールなし</span>
                                         ) : (
                                             targetAssumeableRoles.map((r) => (
                                                 <span
                                                     key={r.assignment_id || r.role_id}
-                                                    className="px-2.5 py-1 text-xs rounded-full bg-indigo-500/20 border border-indigo-400/30 flex items-center gap-1.5"
+                                                    className="px-2.5 py-1 text-xs rounded-full bg-indigo-50 border border-indigo-300 text-indigo-900 flex items-center gap-1.5"
                                                 >
                                                     <span className="font-mono font-semibold">{r.role_id}</span>
                                                     <button
                                                         type="button"
                                                         onClick={() => handleUnassignAssumeableRole(r.role_id)}
-                                                        className="hover:text-rose-300 opacity-75 hover:opacity-100"
+                                                        className="text-indigo-700 hover:text-rose-700 font-bold"
                                                         title="管理ロールを剥奪"
                                                     >
                                                         ✕
@@ -578,47 +675,115 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                                     </div>
                                 </div>
                             </div>
-                            {selectedTargetUuid && (
-                                <form onSubmit={handleAssignAssumeableRole} className="grid grid-cols-1 md:grid-cols-4 gap-2 pt-2 border-t border-white/10">
-                                    <select
-                                        value={assignRoleId}
-                                        onChange={(e) => setAssignRoleId(e.target.value)}
-                                        className="bg-black/30 border border-white/15 rounded-lg px-3 py-2 text-xs"
-                                    >
-                                        <option value="">付与ロールを選択...</option>
-                                        {(iamRolesCatalog.length > 0 ? iamRolesCatalog : [
-                                            { role_id: 'iam-admin', label: 'iam-admin' },
-                                            { role_id: 'pdp-admin', label: 'pdp-admin' },
-                                            { role_id: 'audit-admin', label: 'audit-admin' },
-                                            { role_id: 'mcp-admin', label: 'mcp-admin' },
-                                            { role_id: 'knowledge-admin', label: 'knowledge-admin' }
-                                        ]).map((r) => {
-                                            const rid = r.role_id || r.id || r;
-                                            return <option key={rid} value={rid}>{rid}</option>;
-                                        })}
-                                    </select>
-                                    <input
-                                        type="text"
-                                        value={assignApprovalId}
-                                        onChange={(e) => setAssignApprovalId(e.target.value)}
-                                        placeholder="4-eyes 承認 ID（統制ロール時必須）"
-                                        className="bg-black/30 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono"
-                                    />
-                                    <input
-                                        type="text"
-                                        value={assignReason}
-                                        onChange={(e) => setAssignReason(e.target.value)}
-                                        placeholder="付与理由"
-                                        className="bg-black/30 border border-white/15 rounded-lg px-3 py-2 text-xs"
-                                    />
-                                    <button
-                                        type="submit"
-                                        className="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded-lg text-xs font-bold"
-                                    >
-                                        パスキー署名で付与
-                                    </button>
-                                </form>
-                            )}
+                            {selectedTargetUuid && (() => {
+                                const targetUser = usersList.find((u) => u.user_uuid === selectedTargetUuid);
+                                const currentBoundary = targetUser?.permission_boundary || 'standard-user-boundary';
+                                const boundaryOptions = boundariesCatalog.length > 0 ? boundariesCatalog : [
+                                    { boundary_id: 'standard-user-boundary', description: '一般ユーザー上限 (user のみ)' },
+                                    { boundary_id: 'domain-admin-boundary', description: '実務ドメイン Admin 上限 (mcp / knowledge)' },
+                                    { boundary_id: 'control-admin-boundary', description: '統制系管理者上限 (iam / pdp / audit 等)' },
+                                    { boundary_id: 'breakglass-boundary', description: '緊急 Break-Glass 上限 (全ロール)' }
+                                ];
+                                return (
+                                    <div className="space-y-3 pt-3 border-t border-slate-200">
+                                        {/* Step 1: Permission Boundary 変更 */}
+                                        <div className="space-y-2">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                                <div className="text-xs font-semibold text-slate-800">
+                                                    1. Permission Boundary（権限上限）の変更
+                                                </div>
+                                                <span className="px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-amber-50 text-amber-900 border border-amber-300">
+                                                    現在: {currentBoundary}
+                                                </span>
+                                            </div>
+                                            <p className="text-[11px] text-slate-600">
+                                                管理ロールを付与する前に、対象ユーザーの権限上限（例: <code>domain-admin-boundary</code>）を引き上げる必要があります（自己変更禁止）。
+                                            </p>
+                                            <form onSubmit={handleUpdatePermissionBoundary} className="grid grid-cols-1 md:grid-cols-4 gap-2">
+                                                <select
+                                                    value={boundaryToSet}
+                                                    onChange={(e) => setBoundaryToSet(e.target.value)}
+                                                    className="bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-2 text-xs"
+                                                >
+                                                    {boundaryOptions.map((b) => (
+                                                        <option key={b.boundary_id} value={b.boundary_id}>
+                                                            {b.boundary_id}（{b.description || b.boundary_id}）
+                                                        </option>
+                                                    ))}
+                                                </select>
+                                                <input
+                                                    type="text"
+                                                    value={boundaryApprovalId}
+                                                    onChange={(e) => setBoundaryApprovalId(e.target.value)}
+                                                    placeholder="4-eyes 承認 ID（Strict 統制上限時）"
+                                                    className="bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-2 text-xs font-mono"
+                                                />
+                                                <input
+                                                    type="text"
+                                                    value={boundaryReason}
+                                                    onChange={(e) => setBoundaryReason(e.target.value)}
+                                                    placeholder="上限変更の理由"
+                                                    className="bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-2 text-xs"
+                                                />
+                                                <button
+                                                    type="submit"
+                                                    className="bg-amber-600 hover:bg-amber-700 text-white px-3 py-2 rounded-lg text-xs font-bold"
+                                                >
+                                                    パスキー署名で上限変更
+                                                </button>
+                                            </form>
+                                        </div>
+
+                                        {/* Step 2: Assumeable Role 付与 */}
+                                        <div className="space-y-2 pt-3 border-t border-slate-200">
+                                            <div className="text-xs font-semibold text-slate-800">
+                                                2. 管理ロール（Assumeable Role）の付与
+                                            </div>
+                                            <form onSubmit={handleAssignAssumeableRole} className="grid grid-cols-1 md:grid-cols-4 gap-2">
+                                                <select
+                                                    value={assignRoleId}
+                                                    onChange={(e) => setAssignRoleId(e.target.value)}
+                                                    className="bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-2 text-xs"
+                                                >
+                                                    <option value="">付与ロールを選択...</option>
+                                                    {(iamRolesCatalog.length > 0 ? iamRolesCatalog : [
+                                                        { role_id: 'iam-admin', label: 'iam-admin' },
+                                                        { role_id: 'pdp-admin', label: 'pdp-admin' },
+                                                        { role_id: 'audit-admin', label: 'audit-admin' },
+                                                        { role_id: 'mcp-admin', label: 'mcp-admin' },
+                                                        { role_id: 'knowledge-admin', label: 'knowledge-admin' }
+                                                    ])
+                                                        .filter((r) => (r.role_id || r.id || r) !== 'user')
+                                                        .map((r) => {
+                                                            const rid = r.role_id || r.id || r;
+                                                            return <option key={rid} value={rid}>{rid}</option>;
+                                                        })}
+                                                </select>
+                                                <input
+                                                    type="text"
+                                                    value={assignApprovalId}
+                                                    onChange={(e) => setAssignApprovalId(e.target.value)}
+                                                    placeholder="4-eyes 承認 ID（統制ロール時必須）"
+                                                    className="bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-2 text-xs font-mono"
+                                                />
+                                                <input
+                                                    type="text"
+                                                    value={assignReason}
+                                                    onChange={(e) => setAssignReason(e.target.value)}
+                                                    placeholder="付与理由"
+                                                    className="bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-2 text-xs"
+                                                />
+                                                <button
+                                                    type="submit"
+                                                    className="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded-lg text-xs font-bold"
+                                                >
+                                                    パスキー署名で付与
+                                                </button>
+                                            </form>
+                                        </div>
+                                    </div>
+                                );
+                            })()}
                         </div>
                     )}
 

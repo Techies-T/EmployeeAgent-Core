@@ -1,13 +1,39 @@
-# 🛡️ EmployeeAgent-Core (EA-Core v1.3.0)
+# 🛡️ EmployeeAgent-Core (EA-Core v2.0.0-beta.1)
 
 **Zero Trust Architecture (ZTA) 準拠・エンタープライズ AI エージェント デスクトップ OS & モジュラー MCP プラットフォーム**
 
-[![Version](https://img.shields.io/badge/version-EA--Core%201.3.0-blue.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-EA--Core%202.0.0--beta.1-orange.svg)](./CHANGELOG.md)
 [![Architecture](https://img.shields.io/badge/Security-Zero%20Trust%20(NIST%20SP%20800--207)-emerald.svg)](#1-ea-core-とは何か--ea-core-でできること)
 [![Protocol](https://img.shields.io/badge/MCP-OAuth%202.0%20JWT%20%2B%20SSE-purple.svg)](#3-同梱-mcp-サンプルデータnpb-プロ野球--デジタル庁-行政手続データ)
 [![SupplyChain](https://img.shields.io/badge/Plugin%20Security-PQC%20Hybrid%20%2B%20Cosign%20OIDC-indigo.svg)](#macosui-community-から移行される方へモジュラー構成への進化)
 
 **EmployeeAgent-Core (`EA-Core`)** は、企業内のデータベース（MariaDB / **AWS Aurora MySQL / AWS RDS MariaDB・MySQL [IAM 認証]**）・業務システム・社内ナレッジを **Zero Trust Architecture (ZTA)** の厳格なガバナンス下で AI エージェント（Google Gemini / Anthropic Claude / ローカル LLM Gemma 4）と安全に接続する Web デスクトップ OS 基盤です。
+
+---
+
+## 🚀 EA-Core v2.0.0 (Beta) エンタープライズ ZTA セキュリティ刷新
+
+> [!NOTE]
+> **`v2.0.0-beta.1`** は、従来の常時管理者（Standing Admin）モデルから **NIST SP 800-207 / Zero Standing Privileges (ZSP)** 準拠のエンタープライズ統制基盤へ全面刷新したメジャーバージョンアップ（ベータ版）です。詳細な検証記録は [WalkThrough ドキュメント](./docs/feat-zta-least-privilege-pdp-passkey-audit.WalkThrough.md) をご参照ください。
+
+### 1. 最小権限の原則・職務分離 (SoD)・Change Role 導入
+* **Zero Standing Privileges (ZSP)**: 常時 `admin` を廃止し、全ユーザーは平常時 `user`（＋非特権の業務ロール）でログインします。管理操作が必要なときのみ、メニューバーの **Change Role** から対象ロール（`iam-admin`, `pdp-admin`, `audit-admin`, `mcp-admin`, `knowledge-admin`, `root-breakglass`）へ一時昇格します。
+* **Permission Boundary（権限上限）**: 4段階の権限境界（`standard-user-boundary` / `domain-admin-boundary` / `control-admin-boundary` / `breakglass-boundary`）を API 層・DB 層双方で強制適用し、一般ユーザーからの自己昇格を構造的に遮断します。
+* **Solo / Enterprise Strict デュアル運用モード & 4-eyes 二重承認**: 少人数・検証向けの `solo` モードと、本番統制向けの `enterprise_strict` モードを搭載。`enterprise_strict` では統制ロール付与・Boundary 引き上げ・モードダウングレードに第二承認者による **4-eyes 承認** とパスキー再認証を必須化しています。
+
+### 2. PDP 厳格化・JIT 時限権限委任・PostgreSQL 16 `FORCE RLS`
+* **名前空間・ドメイン別 PDP ポリシー管理**: `mcp` / `knowledge` / `iam` / `system` ドメインごとにポリシーを分離し、バージョニング・変更前プレビュー・ワンクリックロールバックに対応しました。
+* **JIT（Just-In-Time）リース承認フロー**: `pdp-admin` による時限編集リース（`mcp-pdp-editor` / `knowledge-pdp-editor` 等）の申請承認・プッシュ付与・強制失効を実装しました。
+* **DB 層多層防御（PostgreSQL 16）**: `FORCE ROW LEVEL SECURITY`、`NOBYPASSRLS` ランタイムロール、最小権限の列レベル GRANT、`NOLOGIN` テーブル所有者分離により、アプリケーション層突破時でもテナント・ワークスペース越境や不正更新を DB 層で拒否します。
+
+### 3. WORM ハッシュチェーン監査ログ ＆ 独立監査コンソール
+* **改ざん検知・追記専用（WORM）**: RFC 8785 JCS 正規化 ＋ SHA-256 ハッシュチェーン、DB トリガーによる `UPDATE`/`DELETE` 全面禁止、外部アンカー検証、および監査記録失敗時の fail-closed ロールバックを実装しました。
+* **独立・専用監査コンソール**: System Settings から独立した専用アプリ（メニューバー「監査」）として刷新し、ロール別スコープ（`audit-admin`, `iam-admin`, `pdp-admin`, `mcp-admin`, `knowledge-admin`）に応じた監査ログ検索・整合性検証・証跡エクスポートを提供します。
+
+### 4. WebAuthn / FIDO2 パスキー端末認証の全面刷新
+* **`@simplewebauthn/server` 移行 ＆ 7要素コンテキスト結合 (`reauth_proof`)**: 機微な管理操作ごとに `tenant_id / workspace_id / actor_id / intent / target / grantee / nonce` を SHA-256 でチャレンジへ結合し、WYSIWYS モーダルでパスキー生体認証（`UV=1`）を強制します。
+* **セッション防御強化**: バックドア封鎖、Refresh Token Rotation ＋ Reuse Detection、DPoP 検証、クローン検知（SignCount 凍結）、4-eyes Recovery Token、Chrome パスワードマネージャー／Apple iCloud キーチェーン／ハードウェアキーの複数端末登録に対応しました。
+* **UI コントラスト防止ハーネス (`npm run check:contrast`)**: ビルド時に低コントラスト配色を自動検知する静的解析ハーネスを導入しました。
 
 ---
 
@@ -28,6 +54,7 @@
 
 ## 📑 目次
 
+0. [EA-Core v2.0.0 (Beta) エンタープライズ ZTA セキュリティ刷新](#-ea-core-v200-beta-エンタープライズ-zta-セキュリティ刷新)
 1. [EA-Core とは何か / EA-Core でできること](#1-ea-core-とは何か--ea-core-でできること)
 2. [ウィジェット単位での段階的な機能拡張アーキテクチャ](#2-ウィジェット単位での段階的な機能拡張アーキテクチャ)
 3. [同梱 MCP サンプルデータ（NPB プロ野球 & デジタル庁 行政手続データ）](#3-同梱-mcp-サンプルデータnpb-プロ野球--デジタル庁-行政手続データ)

@@ -74,6 +74,7 @@
   - **Round 1**: P0 9 件（`U-01`〜`U-09`：4-eyes `REAUTH_INTENTS` 欠落、`assumeable_roles` / 承認 UI 欠如、`ChangeRoleSwitcher` の `*-pdp-editor` / `active_jit_leases` 未対応、WS 未選択、PDP 初期シード・作成 UI 欠如、`mcp-admin` 403 / `iam-admin` SoD 違反、`PUT /api/users/:id/role`、運用モード UI 権限制御）＋ セキュリティ・UX P1 18 件を検出・一括修正。
   - **Round 2〜4**: 4-eyes パスキーポリシー緩和の同一 Tx 原子消費（`R-P0-1`）、`005_uat_hardening.sql` 新規 PG16 initdb 修正・`iam_update_user_business_role` 内部多層検証（`R2-P0-1/2/3`）、`knowledge-pdp-editor` 越境読取遮断（`B4-1`）、`ZtaPolicyMatrixTab` の `/api/pdp/policies` 統一＋PEP 同期（`B4-2`）、`ragAiProvider` キー整合（`B4-3`）を修正・回帰テスト追加。
   - **Round 5〜8**: `corePlugins.cjs` の誤挿入除去＋スモークテスト追加（`R5-P0-1`）、`pdpPolicyRepository.cjs` のワイルドカード拒否・WS 所属検証・WS 単位マージ同期・COMMIT 後 fail-closed 同期（`R5-M1..M3`, `R6-M1/M2`）、ロール分離 PG 向け `ea_app_role` 列限定 `GRANT SELECT (id, workspace_id)`（`R7-M1`）を完了し、**Round 8 で最終 UAT PASS**。
+  - **追加実機テスト対応（v2.0.0-beta.1 リリース前）**: `UsersTab.jsx` へ Permission Boundary（権限上限）確認・変更 UI および Active Users 行への上限・管理ロールバッジ併記を追加、ライト背景上の赤／緑バナー配色修正、および `scripts/check-ui-contrast.mjs` への半透明カラー背景＋淡色文字検知ルール追加を完了。
 
 ---
 

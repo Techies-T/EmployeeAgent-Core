@@ -45,6 +45,25 @@ const RULES = [
             WALLPAPER_OVERLAY_FILES.has(relPath) &&
             tokens.some((t) => /^bg-white\/(?:[1-3]?[0-5]|[5-9])$/.test(t)) &&
             tokens.includes('text-white')
+    },
+    {
+        id: 'TRANSLUCENT_TINT_WITH_PALE_TEXT',
+        message: 'ライト背景の画面で半透明カラー背景 (bg-*-500/10..30) と淡色文字 (text-*-100/200/300) を使うと文字が読めなくなります。bg-*-50 + text-*-800/900 等の高コントラスト配色を使用してください。',
+        test: (tokens, relPath, contextLines) => {
+            const isLightSurfaceApp =
+                relPath.startsWith('src/apps/SystemSettings/') ||
+                relPath.startsWith('src/apps/AuditConsole/');
+            if (!isLightSurfaceApp) return false;
+            const hasTranslucentTint = tokens.some((t) =>
+                /^bg-(?:rose|red|emerald|green|amber|yellow|blue|indigo|purple|sky|cyan|teal|orange|slate|gray)-[45]00\/(?:10|15|20|25|30)$/.test(t)
+            );
+            const hasPaleText = tokens.some((t) =>
+                /^text-(?:rose|red|emerald|green|amber|yellow|blue|indigo|purple|sky|cyan|teal|orange|slate|gray)-(?:100|200|300)$/.test(t)
+            );
+            if (!hasTranslucentTint || !hasPaleText) return false;
+            const insideDarkContainer = /\b(?:bg-(?:slate|gray|zinc|neutral|stone|indigo|blue)-9[05]0|bg-black|from-[a-z]+-9[05]0)\b/.test(contextLines);
+            return !insideDarkContainer;
+        }
     }
 ];
 
@@ -74,10 +93,11 @@ for (const file of files) {
         for (const m of classMatches) {
             const cls = m[1] || m[2] || m[3] || '';
             const segments = cls.includes('?') ? cls.split(/[?:]/g) : [cls];
+            const contextLines = lines.slice(Math.max(0, i - 25), i + 1).join('\n');
             for (const seg of segments) {
                 const tokens = extractBaseTokens(seg);
                 for (const rule of RULES) {
-                    if (rule.test(tokens, relPath)) {
+                    if (rule.test(tokens, relPath, contextLines)) {
                         violations.push({
                             file: relPath,
                             line: i + 1,
