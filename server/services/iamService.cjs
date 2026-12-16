@@ -415,6 +415,25 @@ async function appendAuditFailClosed(tx, event, deps = {}) {
         `UPDATE audit_tenant_chains SET last_seq = ?, last_hash = ?, updated_at = ? WHERE tenant_id = ?`,
         [nextSeq, integrityHash, fmtTs(new Date()), normalizedEvent.tenant_id]
     );
+
+    // SQLite 運用時は専用監査コンソールが参照する audit_database.sqlite へもハッシュチェーン付きでミラー追記する
+    // （PostgreSQL 運用時は同一 DB の audit_logs へ直接書き込まれるため不要、テスト実行時は一時 DB を汚さないよう除外）
+    if (
+        process.env.NODE_ENV !== 'test'
+        && !process.env.SQLITE_DB_PATH
+        && auditService
+        && typeof auditService.appendAuditEvent === 'function'
+    ) {
+        try {
+            await auditService.appendAuditEvent({
+                ...normalizedEvent,
+                event_id: genId()
+            }, { failClosed: false });
+        } catch (mirrorErr) {
+            console.error('[ZTA IAM] Failed to mirror SQLite audit event to audit_database.sqlite:', mirrorErr.message);
+        }
+    }
+
     return normalizedEvent.event_id;
 }
 
