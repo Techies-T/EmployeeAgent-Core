@@ -359,7 +359,53 @@ const AuditConsole = ({ currentUser }) => {
                     )}
 
                     {/* Filter Toolbar */}
-                    <div className="bg-white p-3 rounded-xl border border-slate-200 flex flex-wrap items-center gap-2.5 text-xs">
+                    <div className="bg-white p-3 rounded-xl border border-slate-200 space-y-2.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[11px] font-semibold text-slate-500 mr-1">クイック監視:</span>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    if (roleMeta?.canVerify) setDomainFilter('auth');
+                                    setDecisionFilter('');
+                                    setActionFilter('');
+                                }}
+                                className={`px-2.5 py-1 rounded-full border font-semibold transition ${
+                                    domainFilter === 'auth' && !decisionFilter
+                                        ? 'bg-indigo-600 text-white border-indigo-600'
+                                        : 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                                }`}
+                            >
+                                🔑 Change Role 履歴 (auth)
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    if (roleMeta?.canVerify) setDomainFilter('');
+                                    setDecisionFilter('DENY');
+                                    setActionFilter('');
+                                }}
+                                className={`px-2.5 py-1 rounded-full border font-semibold transition ${
+                                    decisionFilter === 'DENY'
+                                        ? 'bg-rose-600 text-white border-rose-600'
+                                        : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                                }`}
+                            >
+                                🚨 不正試行・拒否 (DENY)
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    if (roleMeta?.canVerify) setDomainFilter('');
+                                    setDecisionFilter('');
+                                    setActionFilter('');
+                                }}
+                                className="px-2.5 py-1 rounded-full border bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100 font-medium transition"
+                            >
+                                すべて表示
+                            </button>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2.5">
                         <select
                             value={period}
                             onChange={(e) => setPeriod(e.target.value)}
@@ -377,11 +423,11 @@ const AuditConsole = ({ currentUser }) => {
                                 className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white"
                             >
                                 <option value="">全ドメイン</option>
+                                <option value="auth">auth (Change Role・認証)</option>
+                                <option value="iam">iam (ロール・権限境界)</option>
                                 <option value="mcp">mcp</option>
                                 <option value="knowledge">knowledge</option>
-                                <option value="iam">iam</option>
                                 <option value="system">system</option>
-                                <option value="auth">auth</option>
                                 <option value="audit">audit</option>
                             </select>
                         )}
@@ -401,7 +447,7 @@ const AuditConsole = ({ currentUser }) => {
                             type="text"
                             value={actionFilter}
                             onChange={(e) => setActionFilter(e.target.value)}
-                            placeholder="アクション絞り込み (例: policy:update)"
+                            placeholder="アクション絞り込み (例: role:assume, authz:deny)"
                             className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 flex-1 min-w-[200px]"
                         />
 
@@ -411,6 +457,7 @@ const AuditConsole = ({ currentUser }) => {
                         >
                             更新
                         </button>
+                        </div>
                     </div>
 
                     {/* Audit Event Table */}

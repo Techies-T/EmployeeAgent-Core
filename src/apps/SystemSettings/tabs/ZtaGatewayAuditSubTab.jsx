@@ -163,12 +163,12 @@ const ZtaGatewayAuditSubTab = ({ user }) => {
 
                 <div className={`p-3.5 rounded-xl border ${
                     (summary?.deviation_count || 0) > 0 
-                        ? 'bg-amber-950/20 border-amber-500/40' 
+                        ? 'bg-slate-900 border-amber-500/70 ring-1 ring-amber-500/30' 
                         : 'bg-slate-900 border-slate-800'
                 }`}>
-                    <span className="text-xs font-medium text-amber-400">YAML一貫性逸脱 (DEVIATION)</span>
-                    <div className="text-2xl font-bold text-amber-400 mt-1">
-                        {summary?.deviation_count ?? logs.filter(l => l.consistency && !l.consistency.is_consistent).length} <span className="text-xs font-normal text-slate-500">件</span>
+                    <span className="text-xs font-medium text-amber-300">YAML一貫性逸脱 (DEVIATION)</span>
+                    <div className="text-2xl font-bold text-amber-300 mt-1">
+                        {summary?.deviation_count ?? logs.filter(l => l.consistency && !l.consistency.is_consistent).length} <span className="text-xs font-normal text-slate-300">件</span>
                         {(summary?.deviation_count || 0) > 0 && <span className="ml-1 text-sm">⚠️</span>}
                     </div>
                 </div>
