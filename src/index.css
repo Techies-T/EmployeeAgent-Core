@@ -3,10 +3,8 @@
 @tailwind utilities;
 
 @layer base {
-  /* コントラスト事故防止ハーネス: OSダークモード時にbg未指定のフォーム要素が黒背景+黒文字になるのを構造的に防止 */
-  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
-  textarea,
-  select {
+  /* コントラスト事故防止ハーネス: :where() で詳細度 0 にし、bg-transparent や Tailwind ユーティリティの上書きを妨げずに未指定フォームの黒背景+黒文字を防止 */
+  :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]), textarea, select) {
     color-scheme: light;
     background-color: #ffffff;
     color: #0f172a;
