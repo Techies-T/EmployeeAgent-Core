@@ -309,11 +309,19 @@ const PluginHostFrame = ({
                     src={resolvedSrc}
                     title={title}
                     className="w-full h-full border-0"
-                    sandbox={
-                        typeof resolvedSrc === 'string' && resolvedSrc.startsWith('/plugins/')
-                            ? 'allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox'
-                            : 'allow-scripts allow-forms'
-                    }
+                    sandbox={(() => {
+                        try {
+                            const parsed = new URL(resolvedSrc, window.location.origin);
+                            const isLocalVerifiedPlugin =
+                                parsed.origin === window.location.origin &&
+                                (parsed.pathname.startsWith('/plugin-proxy/') || parsed.pathname.startsWith('/plugins/'));
+                            return isLocalVerifiedPlugin
+                                ? 'allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox'
+                                : 'allow-scripts allow-forms';
+                        } catch {
+                            return 'allow-scripts allow-forms';
+                        }
+                    })()}
                     referrerPolicy="no-referrer"
                     onLoad={() => {
                         setIsLoading(false);
