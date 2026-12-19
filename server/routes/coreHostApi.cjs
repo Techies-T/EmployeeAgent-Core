@@ -692,6 +692,113 @@ ${freeSlotsText || 'なし'}
         }
     });
 
+    // =========================================================================
+    // C-2: Server-Side AI Execution Proxy (Zero API Key Exposure to Plugins)
+    // =========================================================================
+
+    router.post('/ai/gemini/interactions', async (req, res) => {
+        try {
+            const apiKey = (await db.getSetting('GEMINI_API_KEY')) || process.env.GEMINI_API_KEY;
+            if (!apiKey) {
+                return res.status(503).json({ error: 'Gemini API Key が設定されていません。System Settings で設定してください。' });
+            }
+            const { params, timeoutMs = 120000 } = req.body || {};
+            if (!params || typeof params !== 'object') {
+                return res.status(400).json({ error: 'params object is required' });
+            }
+            const safeTimeout = Math.min(Math.max(Number(timeoutMs) || 120000, 5000), 300000);
+            const client = new GoogleGenAI({
+                apiKey,
+                httpOptions: { timeout: safeTimeout }
+            });
+            const result = await client.interactions.create(params, { timeout: safeTimeout });
+            return res.json(result);
+        } catch (err) {
+            const status = Number(err?.status) || 500;
+            return res.status(status >= 400 && status < 600 ? status : 500).json({
+                error: err?.message || 'Gemini Interactions proxy error'
+            });
+        }
+    });
+
+    router.post('/ai/gemini/generate-content-stream', async (req, res) => {
+        try {
+            const apiKey = (await db.getSetting('GEMINI_API_KEY')) || process.env.GEMINI_API_KEY;
+            if (!apiKey) {
+                return res.status(503).json({ error: 'Gemini API Key が設定されていません。System Settings で設定してください。' });
+            }
+            const { model, contents, config } = req.body || {};
+            if (!model || !contents) {
+                return res.status(400).json({ error: 'model and contents are required' });
+            }
+            const client = new GoogleGenAI({
+                apiKey,
+                httpOptions: { timeout: 180000 }
+            });
+            const stream = await client.models.generateContentStream({ model, contents, config });
+
+            res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.setHeader('Connection', 'keep-alive');
+            res.flushHeaders?.();
+
+            let aborted = false;
+            req.on('close', () => { aborted = true; });
+
+            for await (const chunk of stream) {
+                if (aborted) break;
+                let text = '';
+                try { text = chunk?.text || ''; } catch { text = ''; }
+                const wireChunk = {
+                    text,
+                    candidates: chunk?.candidates || null,
+                    usageMetadata: chunk?.usageMetadata || null
+                };
+                res.write(JSON.stringify(wireChunk) + '\n');
+            }
+            if (!res.writableEnded) res.end();
+        } catch (err) {
+            if (!res.headersSent) {
+                const status = Number(err?.status) || 500;
+                return res.status(status >= 400 && status < 600 ? status : 500).json({
+                    error: err?.message || 'Gemini stream proxy error'
+                });
+            }
+            try {
+                res.write(JSON.stringify({ error: err?.message || 'Gemini stream interrupted' }) + '\n');
+                res.end();
+            } catch (_) {}
+        }
+    });
+
+    router.post('/ai/claude/messages', async (req, res) => {
+        try {
+            const claudeApiKey = (await db.getSetting('CLAUDE_API_KEY'))
+                || process.env.CLAUDE_API_KEY
+                || process.env.ANTHROPIC_API_KEY;
+            if (!claudeApiKey) {
+                return res.status(503).json({ error: 'Claude API Key が設定されていません。System Settings で設定してください。' });
+            }
+            const payload = req.body;
+            if (!payload || typeof payload !== 'object' || !payload.model || !Array.isArray(payload.messages)) {
+                return res.status(400).json({ error: 'Valid Anthropic messages payload (model, messages) is required' });
+            }
+            const upstream = await fetch('https://api.anthropic.com/v1/messages', {
+                method: 'POST',
+                headers: {
+                    'x-api-key': claudeApiKey,
+                    'anthropic-version': '2023-06-01',
+                    'content-type': 'application/json'
+                },
+                body: JSON.stringify(payload)
+            });
+            const data = await upstream.json().catch(() => ({}));
+            return res.status(upstream.status).json(data);
+        } catch (err) {
+            return res.status(500).json({ error: err?.message || 'Claude messages proxy error' });
+        }
+    });
+
     router.get('/mcp/config', async (req, res) => {
         try {
             const [
