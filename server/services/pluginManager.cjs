@@ -1221,7 +1221,12 @@ async function updateWidgetPlugin(widgetId, req = null) {
     if (!widget) throw new Error(`Widget '${widgetId}' not found`);
 
     if (check.deploymentType === 'container') {
-        if (check.liveContainerNewer && widget.manifestUrl) {
+        const remoteHasNewerThanLive = Boolean(
+            check.latestVersion &&
+            check.liveContainerVersion &&
+            compareSemver(check.latestVersion, check.liveContainerVersion) > 0
+        );
+        if (check.liveContainerNewer && !remoteHasNewerThanLive && widget.manifestUrl) {
             const { remoteManifest, signatureVerification } = await fetchAndVerifyExternalManifest(widget.manifestUrl, req);
             const installedMap = await getInstalledPluginsMap();
             if (installedMap[widgetId]) {
