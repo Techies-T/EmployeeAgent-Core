@@ -11,12 +11,13 @@ services:
     env_file:
       - server/development.env
     environment:
-      - NODE_ENV=development
-      - PORT=8080
-      - DB_TYPE=sqlite
-      - WEBAUTHN_RP_ID=localhost
-      - WEBAUTHN_EXPECTED_ORIGINS=http://localhost:8080
-      - ALLOWED_ORIGINS=http://localhost:8080
+      - NODE_ENV=${NODE_ENV:-development}
+      - PORT=${PORT:-8080}
+      - DB_TYPE=${DB_TYPE:-sqlite}
+      - WEBAUTHN_RP_ID=${WEBAUTHN_RP_ID:-localhost}
+      - WEBAUTHN_EXPECTED_ORIGINS=${WEBAUTHN_EXPECTED_ORIGINS:-http://localhost:8080}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:8080}
+      - TRUST_PROXY_CIDRS=${TRUST_PROXY_CIDRS:-loopback}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
