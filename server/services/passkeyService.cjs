@@ -75,6 +75,8 @@ const REAUTH_INTENTS = new Set([
     'mode_downgrade',
     'breakglass',
     'passkey_register',
+    'passkey_lock',
+    'passkey_unlock',
     'passkey_revoke',
     'passkey_policy_update',
     'passkey_recovery_issue',
@@ -794,7 +796,7 @@ function createPasskeyService(deps = {}) {
                     `SELECT credential_id, transports, status
                        FROM user_passkeys
                       WHERE tenant_id = ? AND user_id = ?
-                        AND status IN ('ACTIVE', 'FROZEN_CLONE_SUSPECTED')`,
+                        AND status IN ('ACTIVE', 'LOCKED', 'FROZEN_CLONE_SUSPECTED')`,
                     [tenantId, userId]
                 );
 
@@ -1340,6 +1342,14 @@ function createPasskeyService(deps = {}) {
 
         // 3. クレデンシャル状態確認
         if (credentialRow.status !== 'ACTIVE') {
+            if (credentialRow.status === 'LOCKED') {
+                console.warn(`[PasskeyAuth] Rejected locked passkey (passkey_id=${credentialRow.passkey_id})`);
+                throw new PasskeySecurityError(
+                    403,
+                    'PASSKEY_LOCKED',
+                    'このパスキーは管理者により一時ロックされています。端末が見つかった場合は IAM 管理者へロック解除を依頼してください。'
+                );
+            }
             if (credentialRow.revoke_reason === 'LEGACY_V1_MIGRATION_REENROLL_REQUIRED') {
                 console.warn(`[PasskeyAuth] Rejected legacy v1.x passkey (passkey_id=${credentialRow.passkey_id}, hash=${String(credentialRow.credential_id_hash || '').slice(0, 12)})`);
                 throw new PasskeySecurityError(
@@ -2233,13 +2243,17 @@ function createPasskeyService(deps = {}) {
                 'パスキーの失効には Fresh Assertion（intent=passkey_revoke）が必須です。'
             );
         }
+        const tenantCtxForReauth = await db.withRlsTransaction('ea_app_role', { tenant_id: tenantId, actor_id: actorId }, (tx) => loadTenantContext(tx, tenantId));
+        const requireDbForAdmin = Boolean(
+            isAdmin && (tenantCtxForReauth.operationMode === 'enterprise_strict' || tenantCtxForReauth.policy.require_device_bound_control_roles)
+        );
         await verifyReauthProof({
             tenantId,
             actorId,
             intent: 'passkey_revoke',
             targetRoleOrLeaseId: passkeyId,
             reauthProof,
-            requireDeviceBound: Boolean(isAdmin),
+            requireDeviceBound: requireDbForAdmin,
             ipAddress,
             userAgent,
             traceId: effectiveTraceId
@@ -2259,7 +2273,7 @@ function createPasskeyService(deps = {}) {
                 if (target.user_id !== actorId && !isAdmin) {
                     throw new PasskeySecurityError(403, 'PASSKEY_REVOKE_FORBIDDEN', '他ユーザーのパスキーは失効できません。');
                 }
-                if (target.status !== 'ACTIVE') {
+                if (target.status !== 'ACTIVE' && target.status !== 'LOCKED') {
                     throw new PasskeySecurityError(409, 'PASSKEY_NOT_ACTIVE', `パスキーは既に ${target.status} 状態です。`);
                 }
 
@@ -2295,7 +2309,7 @@ function createPasskeyService(deps = {}) {
                     const upd = await tx.query(
                         `UPDATE user_passkeys
                             SET status = 'REVOKED', revoked_at = NOW(), revoked_by = $1, revoke_reason = $2
-                          WHERE tenant_id = $3 AND passkey_id = $4 AND status = 'ACTIVE'`,
+                          WHERE tenant_id = $3 AND passkey_id = $4 AND status IN ('ACTIVE', 'LOCKED')`,
                         [actorId, String(reason || 'user_revoked'), tenantId, passkeyId]
                     );
                     if (upd.rowCount !== 1) {
@@ -2306,7 +2320,7 @@ function createPasskeyService(deps = {}) {
                     const upd = await tx.run(
                         `UPDATE user_passkeys
                             SET status = 'REVOKED', revoked_at = ?, revoked_by = ?, revoke_reason = ?
-                          WHERE tenant_id = ? AND passkey_id = ? AND status = 'ACTIVE'`,
+                          WHERE tenant_id = ? AND passkey_id = ? AND status IN ('ACTIVE', 'LOCKED')`,
                         [nowIso, actorId, String(reason || 'user_revoked'), tenantId, passkeyId]
                     );
                     if (upd.changes !== 1) {
@@ -2345,6 +2359,261 @@ function createPasskeyService(deps = {}) {
                 }, { tx });
 
                 return { revoked: true, passkey_id: passkeyId };
+            }
+        );
+    }
+
+    /**
+     * IAM 管理者によるパスキー一時ロック（ACTIVE -> LOCKED + 既存セッション即時失効）
+     * 端末紛失疑い時の一次対応。見つかった場合は unlockPasskey で復帰可能。
+     */
+    async function lockPasskey({
+        tenantId = DEFAULT_TENANT_ID,
+        actorId,
+        assumedRole = null,
+        passkeyId,
+        reason = 'admin_locked_lost_device',
+        reauthProof = null,
+        ipAddress = '127.0.0.1',
+        userAgent = 'unknown',
+        traceId = null
+    }) {
+        const effectiveTraceId = traceId || crypto.randomUUID();
+        const isAdmin = assumedRole && ['iam-admin', 'root-breakglass'].includes(assumedRole);
+        if (!isAdmin) {
+            throw new PasskeySecurityError(
+                403,
+                'PASSKEY_LOCK_FORBIDDEN',
+                'パスキーの一時ロックには iam-admin または root-breakglass への Change Role が必要です。'
+            );
+        }
+        if (!reauthProof) {
+            throw new PasskeySecurityError(
+                403,
+                'PASSKEY_LOCK_REAUTH_REQUIRED',
+                'パスキーのロックには Fresh Assertion（intent=passkey_lock）が必須です。'
+            );
+        }
+
+        const db = getDb();
+        const tenantCtx = await db.withRlsTransaction('ea_app_role', { tenant_id: tenantId, actor_id: actorId }, (tx) => loadTenantContext(tx, tenantId));
+        const requireDbForAdmin = Boolean(
+            tenantCtx.operationMode === 'enterprise_strict' || tenantCtx.policy.require_device_bound_control_roles
+        );
+
+        await verifyReauthProof({
+            tenantId,
+            actorId,
+            intent: 'passkey_lock',
+            targetRoleOrLeaseId: passkeyId,
+            reauthProof,
+            requireDeviceBound: requireDbForAdmin,
+            ipAddress,
+            userAgent,
+            traceId: effectiveTraceId
+        });
+
+        return db.withRlsTransaction(
+            'ea_app_role',
+            { tenant_id: tenantId, actor_id: actorId, assumed_role: assumedRole || '' },
+            async (tx) => {
+                const target = await tx.get(
+                    `SELECT * FROM user_passkeys WHERE tenant_id = ? AND passkey_id = ?`,
+                    [tenantId, passkeyId]
+                );
+                if (!target) {
+                    throw new PasskeySecurityError(404, 'PASSKEY_NOT_FOUND', '対象のパスキーが見つかりません。');
+                }
+                if (target.status !== 'ACTIVE') {
+                    throw new PasskeySecurityError(409, 'PASSKEY_NOT_ACTIVE', `パスキーは現在 ${target.status} 状態のためロックできません。`);
+                }
+                // 自分自身の最後の 1 件ロック防止
+                if (target.user_id === actorId) {
+                    const others = await tx.all(
+                        `SELECT passkey_id FROM user_passkeys WHERE tenant_id = ? AND user_id = ? AND passkey_id <> ? AND status = 'ACTIVE'`,
+                        [tenantId, actorId, passkeyId]
+                    );
+                    if (!others || others.length === 0) {
+                        throw new PasskeySecurityError(
+                            409,
+                            'LAST_COMPLIANT_PASSKEY_PROTECTED',
+                            '自分自身の最後の有効なパスキーはロックできません。'
+                        );
+                    }
+                }
+
+                const { operationMode } = await loadTenantContext(tx, tenantId);
+                const nowIso = new Date().toISOString();
+                if (tx.dbType === 'postgres') {
+                    const upd = await tx.query(
+                        `UPDATE user_passkeys
+                            SET status = 'LOCKED', revoke_reason = $1
+                          WHERE tenant_id = $2 AND passkey_id = $3 AND status = 'ACTIVE'`,
+                        [String(reason || 'admin_locked_lost_device'), tenantId, passkeyId]
+                    );
+                    if (upd.rowCount !== 1) {
+                        throw new PasskeySecurityError(409, 'PASSKEY_LOCK_CONFLICT', 'パスキーのロック更新が確定できませんでした。');
+                    }
+                } else {
+                    const upd = await tx.run(
+                        `UPDATE user_passkeys
+                            SET status = 'LOCKED', revoke_reason = ?
+                          WHERE tenant_id = ? AND passkey_id = ? AND status = 'ACTIVE'`,
+                        [String(reason || 'admin_locked_lost_device'), tenantId, passkeyId]
+                    );
+                    if (upd.changes !== 1) {
+                        throw new PasskeySecurityError(409, 'PASSKEY_LOCK_CONFLICT', 'パスキーのロック更新が確定できませんでした。');
+                    }
+                }
+
+                await sessionSvc.revokeAllUserSessions(tx, {
+                    tenantId,
+                    userId: target.user_id,
+                    passkeyId,
+                    reason: String(reason || 'passkey_admin_locked'),
+                    status: 'REVOKED'
+                });
+
+                await emitAuthAudit({
+                    tenant_id: tenantId,
+                    actor_id: actorId,
+                    actor_role: 'user',
+                    assumed_role: assumedRole || null,
+                    operation_mode: operationMode,
+                    domain: 'auth',
+                    resource_type: 'user_passkey',
+                    resource_id: passkeyId,
+                    action: 'auth:passkey_lock',
+                    decision: 'ALLOW',
+                    reason: String(reason || 'admin_locked_lost_device'),
+                    diff_after: {
+                        passkey_id: passkeyId,
+                        target_user_id: target.user_id,
+                        credential_id_hash: target.credential_id_hash,
+                        status: 'LOCKED',
+                        locked_at: nowIso
+                    },
+                    trace_id: effectiveTraceId,
+                    ip_address: sessionServiceMod.normalizeIp(ipAddress),
+                    user_agent: String(userAgent || 'unknown')
+                }, { tx });
+
+                return { locked: true, passkey_id: passkeyId, status: 'LOCKED' };
+            }
+        );
+    }
+
+    /**
+     * IAM 管理者によるパスキーロック解除（LOCKED -> ACTIVE のみ許可。REVOKED/FROZEN は不可）
+     */
+    async function unlockPasskey({
+        tenantId = DEFAULT_TENANT_ID,
+        actorId,
+        assumedRole = null,
+        passkeyId,
+        reason = 'admin_unlocked_device_found',
+        reauthProof = null,
+        ipAddress = '127.0.0.1',
+        userAgent = 'unknown',
+        traceId = null
+    }) {
+        const effectiveTraceId = traceId || crypto.randomUUID();
+        const isAdmin = assumedRole && ['iam-admin', 'root-breakglass'].includes(assumedRole);
+        if (!isAdmin) {
+            throw new PasskeySecurityError(
+                403,
+                'PASSKEY_UNLOCK_FORBIDDEN',
+                'パスキーのロック解除には iam-admin または root-breakglass への Change Role が必要です。'
+            );
+        }
+        if (!reauthProof) {
+            throw new PasskeySecurityError(
+                403,
+                'PASSKEY_UNLOCK_REAUTH_REQUIRED',
+                'パスキーのロック解除には Fresh Assertion（intent=passkey_unlock）が必須です。'
+            );
+        }
+
+        const db = getDb();
+        const tenantCtx = await db.withRlsTransaction('ea_app_role', { tenant_id: tenantId, actor_id: actorId }, (tx) => loadTenantContext(tx, tenantId));
+        const requireDbForAdmin = Boolean(
+            tenantCtx.operationMode === 'enterprise_strict' || tenantCtx.policy.require_device_bound_control_roles
+        );
+
+        await verifyReauthProof({
+            tenantId,
+            actorId,
+            intent: 'passkey_unlock',
+            targetRoleOrLeaseId: passkeyId,
+            reauthProof,
+            requireDeviceBound: requireDbForAdmin,
+            ipAddress,
+            userAgent,
+            traceId: effectiveTraceId
+        });
+
+        return db.withRlsTransaction(
+            'ea_app_role',
+            { tenant_id: tenantId, actor_id: actorId, assumed_role: assumedRole || '' },
+            async (tx) => {
+                const target = await tx.get(
+                    `SELECT * FROM user_passkeys WHERE tenant_id = ? AND passkey_id = ?`,
+                    [tenantId, passkeyId]
+                );
+                if (!target) {
+                    throw new PasskeySecurityError(404, 'PASSKEY_NOT_FOUND', '対象のパスキーが見つかりません。');
+                }
+                if (target.status !== 'LOCKED') {
+                    throw new PasskeySecurityError(409, 'PASSKEY_NOT_LOCKED', `パスキーは現在 ${target.status} 状態のためロック解除できません（LOCKED のみ解除可能）。`);
+                }
+
+                const { operationMode } = await loadTenantContext(tx, tenantId);
+                if (tx.dbType === 'postgres') {
+                    const upd = await tx.query(
+                        `UPDATE user_passkeys
+                            SET status = 'ACTIVE', revoke_reason = NULL
+                          WHERE tenant_id = $1 AND passkey_id = $2 AND status = 'LOCKED'`,
+                        [tenantId, passkeyId]
+                    );
+                    if (upd.rowCount !== 1) {
+                        throw new PasskeySecurityError(409, 'PASSKEY_UNLOCK_CONFLICT', 'パスキーのロック解除が確定できませんでした。');
+                    }
+                } else {
+                    const upd = await tx.run(
+                        `UPDATE user_passkeys
+                            SET status = 'ACTIVE', revoke_reason = NULL
+                          WHERE tenant_id = ? AND passkey_id = ? AND status = 'LOCKED'`,
+                        [tenantId, passkeyId]
+                    );
+                    if (upd.changes !== 1) {
+                        throw new PasskeySecurityError(409, 'PASSKEY_UNLOCK_CONFLICT', 'パスキーのロック解除が確定できませんでした。');
+                    }
+                }
+
+                await emitAuthAudit({
+                    tenant_id: tenantId,
+                    actor_id: actorId,
+                    actor_role: 'user',
+                    assumed_role: assumedRole || null,
+                    operation_mode: operationMode,
+                    domain: 'auth',
+                    resource_type: 'user_passkey',
+                    resource_id: passkeyId,
+                    action: 'auth:passkey_unlock',
+                    decision: 'ALLOW',
+                    reason: String(reason || 'admin_unlocked_device_found'),
+                    diff_after: {
+                        passkey_id: passkeyId,
+                        target_user_id: target.user_id,
+                        credential_id_hash: target.credential_id_hash,
+                        status: 'ACTIVE'
+                    },
+                    trace_id: effectiveTraceId,
+                    ip_address: sessionServiceMod.normalizeIp(ipAddress),
+                    user_agent: String(userAgent || 'unknown')
+                }, { tx });
+
+                return { unlocked: true, passkey_id: passkeyId, status: 'ACTIVE' };
             }
         );
     }
@@ -3079,6 +3348,8 @@ function createPasskeyService(deps = {}) {
         verifyReauthProof,
         listPasskeys,
         renamePasskey,
+        lockPasskey,
+        unlockPasskey,
         revokePasskey,
         revokeDormantPasskeys,
         issueRecoveryToken,
@@ -3118,6 +3389,8 @@ module.exports = {
     verifyReauthProof: defaultInstance.verifyReauthProof,
     listPasskeys: defaultInstance.listPasskeys,
     renamePasskey: defaultInstance.renamePasskey,
+    lockPasskey: defaultInstance.lockPasskey,
+    unlockPasskey: defaultInstance.unlockPasskey,
     revokePasskey: defaultInstance.revokePasskey,
     revokeDormantPasskeys: defaultInstance.revokeDormantPasskeys,
     issueRecoveryToken: defaultInstance.issueRecoveryToken,

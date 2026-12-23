@@ -6,6 +6,7 @@ import { privilegedFetch } from '../../../utils/privilegedFetch';
 
 const STATUS_BADGES = {
     ACTIVE: { label: '有効 (ACTIVE)', className: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+    LOCKED: { label: '一時ロック中 (LOCKED)', className: 'bg-amber-50 text-amber-800 border-amber-300' },
     FROZEN_CLONE_SUSPECTED: { label: 'クローン疑い凍結', className: 'bg-red-50 text-red-700 border-red-200' },
     REVOKED: { label: '失効済み (REVOKED)', className: 'bg-gray-100 text-gray-500 border-gray-200' }
 };

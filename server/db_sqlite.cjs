@@ -312,7 +312,7 @@ function initDb() {
         device_label TEXT DEFAULT 'Passkey',
         os_info TEXT DEFAULT 'unknown',
         is_breakglass_key INTEGER DEFAULT 0,
-        status TEXT DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REVOKED', 'FROZEN_CLONE_SUSPECTED')),
+        status TEXT DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'LOCKED', 'REVOKED', 'FROZEN_CLONE_SUSPECTED')),
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         last_used_at DATETIME,
         last_used_ip TEXT,

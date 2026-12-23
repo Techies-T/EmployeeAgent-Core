@@ -158,7 +158,7 @@ CREATE TABLE IF NOT EXISTS user_passkeys (
     os_info               VARCHAR(128) NOT NULL DEFAULT 'unknown',
     is_breakglass_key     BOOLEAN NOT NULL DEFAULT false,
     status                VARCHAR(32) NOT NULL DEFAULT 'ACTIVE'
-                          CHECK (status IN ('ACTIVE', 'REVOKED', 'FROZEN_CLONE_SUSPECTED')),
+                          CHECK (status IN ('ACTIVE', 'LOCKED', 'REVOKED', 'FROZEN_CLONE_SUSPECTED')),
     created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_used_at          TIMESTAMPTZ NULL,
     last_used_ip          INET NULL,

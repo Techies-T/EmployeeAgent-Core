@@ -32,6 +32,8 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
     const [iamPanelStatus, setIamPanelStatus] = useState(null);
     const [iamPanelError, setIamPanelError] = useState(null);
     const [pendingReauth, setPendingReauth] = useState(null);
+    const [targetPasskeys, setTargetPasskeys] = useState([]);
+    const [targetPasskeysLoading, setTargetPasskeysLoading] = useState(false);
 
     const canManageIamRoles = ['iam-admin', 'root-breakglass'].includes(user?.assumed_role)
         || (hasAction && hasAction('action:manage_roles'));
@@ -129,6 +131,30 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
         } catch (e) { console.error(e); }
     }, []);
 
+    const fetchTargetPasskeys = useCallback(async (targetUuid) => {
+        if (!targetUuid) {
+            setTargetPasskeys([]);
+            return;
+        }
+        setTargetPasskeysLoading(true);
+        try {
+            const res = await privilegedFetch(`/api/auth/passkey/list?user_id=${encodeURIComponent(targetUuid)}`, {
+                cache: 'no-store'
+            });
+            if (res.ok) {
+                const data = await res.json();
+                setTargetPasskeys(Array.isArray(data.passkeys) ? data.passkeys : []);
+            } else {
+                setTargetPasskeys([]);
+            }
+        } catch (e) {
+            console.error(e);
+            setTargetPasskeys([]);
+        } finally {
+            setTargetPasskeysLoading(false);
+        }
+    }, []);
+
     useEffect(() => {
         if (hasAction && (hasAction('action:manage_users') || hasAction('action:invite_users'))) {
             fetchUsersList();
@@ -176,12 +202,14 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
     useEffect(() => {
         if (selectedTargetUuid && canManageIamRoles) {
             fetchTargetAssumeableRoles(selectedTargetUuid);
+            fetchTargetPasskeys(selectedTargetUuid);
             const targetUser = usersList.find((u) => u.user_uuid === selectedTargetUuid);
             setBoundaryToSet(targetUser?.permission_boundary || 'standard-user-boundary');
         } else {
             setBoundaryToSet('');
+            setTargetPasskeys([]);
         }
-    }, [selectedTargetUuid, canManageIamRoles, fetchTargetAssumeableRoles, usersList, user?.assumed_role, user?.role_session_id]);
+    }, [selectedTargetUuid, canManageIamRoles, fetchTargetAssumeableRoles, fetchTargetPasskeys, usersList, user?.assumed_role, user?.role_session_id]);
 
     const handleUpdatePermissionBoundary = (e) => {
         e.preventDefault();
@@ -288,6 +316,99 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                 if (!res.ok) throw new Error(data.message || data.error || '管理ロールの剥奪に失敗しました');
                 setIamPanelStatus(`管理ロール ${roleId} を剥奪しました。`);
                 await fetchTargetAssumeableRoles(selectedTargetUuid);
+            }
+        });
+    };
+
+    const handleLockTargetPasskey = (pk) => {
+        setIamPanelError(null);
+        setIamPanelStatus(null);
+        setPendingReauth({
+            context: {
+                tenant_id: user?.tenant_id || null,
+                workspace_id: null,
+                actor_id: user?.user_uuid || user?.id || null,
+                intent: 'passkey_lock',
+                target_role_or_lease_id: pk.passkey_id,
+                grantee_user_id: null,
+                require_device_bound: user?.operation_mode === 'enterprise_strict'
+            },
+            executeFn: async (reauthProof) => {
+                const res = await privilegedFetch(`/api/auth/passkey/${encodeURIComponent(pk.passkey_id)}/lock`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        reason: 'admin_locked_lost_device',
+                        reauth_proof: reauthProof
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.message || data.error || 'パスキーの一時ロックに失敗しました');
+                setIamPanelStatus(`パスキー「${pk.device_label || pk.passkey_id}」を一時ロックし、関連セッションを失効しました。`);
+                await fetchTargetPasskeys(selectedTargetUuid);
+            }
+        });
+    };
+
+    const handleUnlockTargetPasskey = (pk) => {
+        setIamPanelError(null);
+        setIamPanelStatus(null);
+        setPendingReauth({
+            context: {
+                tenant_id: user?.tenant_id || null,
+                workspace_id: null,
+                actor_id: user?.user_uuid || user?.id || null,
+                intent: 'passkey_unlock',
+                target_role_or_lease_id: pk.passkey_id,
+                grantee_user_id: null,
+                require_device_bound: user?.operation_mode === 'enterprise_strict'
+            },
+            executeFn: async (reauthProof) => {
+                const res = await privilegedFetch(`/api/auth/passkey/${encodeURIComponent(pk.passkey_id)}/unlock`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        reason: 'admin_unlocked_device_found',
+                        reauth_proof: reauthProof
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.message || data.error || 'パスキーのロック解除に失敗しました');
+                setIamPanelStatus(`パスキー「${pk.device_label || pk.passkey_id}」のロックを解除し、再度有効化しました。`);
+                await fetchTargetPasskeys(selectedTargetUuid);
+            }
+        });
+    };
+
+    const handleRevokeTargetPasskey = (pk) => {
+        if (!window.confirm(`一時ロック中のパスキー「${pk.device_label || pk.passkey_id}」を完全に失効（削除）しますか？\n※失効後は元に戻せません。`)) {
+            return;
+        }
+        setIamPanelError(null);
+        setIamPanelStatus(null);
+        setPendingReauth({
+            context: {
+                tenant_id: user?.tenant_id || null,
+                workspace_id: null,
+                actor_id: user?.user_uuid || user?.id || null,
+                intent: 'passkey_revoke',
+                target_role_or_lease_id: pk.passkey_id,
+                grantee_user_id: null,
+                require_device_bound: user?.operation_mode === 'enterprise_strict'
+            },
+            executeFn: async (reauthProof) => {
+                const res = await privilegedFetch(`/api/auth/passkey/${encodeURIComponent(pk.passkey_id)}`, {
+                    method: 'DELETE',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        reason: 'admin_revoked_after_lock',
+                        reauth_proof: reauthProof
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.message || data.error || 'パスキーの失効に失敗しました');
+                setIamPanelStatus(`パスキー「${pk.device_label || pk.passkey_id}」を失効（削除）しました。`);
+                await fetchTargetPasskeys(selectedTargetUuid);
             }
         });
     };
@@ -780,6 +901,103 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                                                     パスキー署名で付与
                                                 </button>
                                             </form>
+                                        </div>
+
+                                        {/* Step 3: 対象ユーザーのパスキー管理（ロック → 削除） */}
+                                        <div className="space-y-2 pt-3 border-t border-slate-200">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                                <div className="text-xs font-semibold text-slate-800">
+                                                    3. 対象ユーザーのパスキー管理（一時ロック → 失効・削除）
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => fetchTargetPasskeys(selectedTargetUuid)}
+                                                    className="text-[11px] text-indigo-700 hover:underline font-medium"
+                                                >
+                                                    ↻ 再読み込み
+                                                </button>
+                                            </div>
+                                            <p className="text-[11px] text-slate-600">
+                                                端末紛失時はまず <strong>一時ロック</strong> を行ってください（見つかった場合はロック解除で復帰可能）。紛失確定後にロック中パスキーを <strong>失効（削除）</strong> できます。
+                                            </p>
+                                            {targetPasskeysLoading ? (
+                                                <div className="text-xs text-slate-500 py-2">パスキー一覧を取得中...</div>
+                                            ) : targetPasskeys.length === 0 ? (
+                                                <div className="text-xs text-slate-500 py-2">登録済みパスキーはありません。</div>
+                                            ) : (
+                                                <div className="space-y-2">
+                                                    {targetPasskeys.map((pk) => {
+                                                        const isSelf = selectedTargetUuid === (user?.user_uuid || user?.id);
+                                                        const badgeClass =
+                                                            pk.status === 'ACTIVE'
+                                                                ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                                                                : pk.status === 'LOCKED'
+                                                                    ? 'bg-amber-50 text-amber-900 border-amber-300'
+                                                                    : pk.status === 'FROZEN_CLONE_SUSPECTED'
+                                                                        ? 'bg-rose-50 text-rose-900 border-rose-300'
+                                                                        : 'bg-slate-100 text-slate-600 border-slate-300';
+                                                        const badgeLabel =
+                                                            pk.status === 'ACTIVE'
+                                                                ? '有効 (ACTIVE)'
+                                                                : pk.status === 'LOCKED'
+                                                                    ? '一時ロック中 (LOCKED)'
+                                                                    : pk.status === 'FROZEN_CLONE_SUSPECTED'
+                                                                        ? 'クローン凍結'
+                                                                        : '失効済み (REVOKED)';
+                                                        return (
+                                                            <div
+                                                                key={pk.passkey_id}
+                                                                className="p-3 rounded-lg bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-2"
+                                                            >
+                                                                <div className="space-y-0.5">
+                                                                    <div className="flex flex-wrap items-center gap-2">
+                                                                        <span className="text-xs font-semibold text-slate-900">
+                                                                            {pk.device_label || 'Passkey'}
+                                                                        </span>
+                                                                        <span className={`px-2 py-0.5 text-[10px] font-semibold rounded border ${badgeClass}`}>
+                                                                            {badgeLabel}
+                                                                        </span>
+                                                                    </div>
+                                                                    <div className="text-[11px] text-slate-500">
+                                                                        OS: {pk.os_info || 'unknown'} / 登録日: {pk.created_at ? new Date(pk.created_at).toLocaleString('ja-JP') : '-'}
+                                                                        {pk.last_used_at ? ` / 最終利用: ${new Date(pk.last_used_at).toLocaleString('ja-JP')}` : ''}
+                                                                    </div>
+                                                                </div>
+                                                                <div className="flex items-center gap-2">
+                                                                    {pk.status === 'ACTIVE' && (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => handleLockTargetPasskey(pk)}
+                                                                            className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white"
+                                                                            title={isSelf ? '自分自身の最後の有効パスキーはロックできません' : '一時ロック（関連セッション即時失効）'}
+                                                                        >
+                                                                            一時ロック
+                                                                        </button>
+                                                                    )}
+                                                                    {pk.status === 'LOCKED' && (
+                                                                        <>
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => handleUnlockTargetPasskey(pk)}
+                                                                                className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white"
+                                                                            >
+                                                                                ロック解除
+                                                                            </button>
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => handleRevokeTargetPasskey(pk)}
+                                                                                className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white"
+                                                                            >
+                                                                                失効（削除）
+                                                                            </button>
+                                                                        </>
+                                                                    )}
+                                                                </div>
+                                                            </div>
+                                                        );
+                                                    })}
+                                                </div>
+                                            )}
                                         </div>
                                     </div>
                                 );

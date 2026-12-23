@@ -17,6 +17,8 @@ const sessionServiceMod = require('../services/sessionService.cjs');
 
 const WORKSPACE_INDEPENDENT_INTENTS = new Set([
     'passkey_register',
+    'passkey_lock',
+    'passkey_unlock',
     'passkey_revoke',
     'passkey_policy_update',
     'passkey_recovery_issue',
@@ -391,6 +393,46 @@ function createPasskeyAuthRouter(deps = {}) {
                 actorId: actor.userId,
                 passkeyId: req.params.id,
                 deviceLabel: req.body?.device_label || req.body?.deviceLabel
+            });
+            return res.status(200).json(result);
+        } catch (err) {
+            return handleRouteError(res, err);
+        }
+    });
+
+    router.post('/api/auth/passkey/:id/lock', requireAuth, async (req, res) => {
+        try {
+            const actor = resolveActor(req);
+            const result = await passkeySvc.lockPasskey({
+                tenantId: actor.tenantId,
+                actorId: actor.userId,
+                assumedRole: actor.assumedRole,
+                passkeyId: req.params.id,
+                reason: req.body?.reason || 'admin_locked_lost_device',
+                reauthProof: req.body?.reauth_proof || req.body?.reauthProof || null,
+                ipAddress: getClientIp(req),
+                userAgent: getUserAgent(req),
+                traceId: getTraceId(req)
+            });
+            return res.status(200).json(result);
+        } catch (err) {
+            return handleRouteError(res, err);
+        }
+    });
+
+    router.post('/api/auth/passkey/:id/unlock', requireAuth, async (req, res) => {
+        try {
+            const actor = resolveActor(req);
+            const result = await passkeySvc.unlockPasskey({
+                tenantId: actor.tenantId,
+                actorId: actor.userId,
+                assumedRole: actor.assumedRole,
+                passkeyId: req.params.id,
+                reason: req.body?.reason || 'admin_unlocked_device_found',
+                reauthProof: req.body?.reauth_proof || req.body?.reauthProof || null,
+                ipAddress: getClientIp(req),
+                userAgent: getUserAgent(req),
+                traceId: getTraceId(req)
             });
             return res.status(200).json(result);
         } catch (err) {
