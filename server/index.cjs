@@ -263,8 +263,10 @@ sessionService.assertNoProductionAuthBackdoors(process.env);
 const app = express();
 const port = process.env.PORT || 3000;
 
-// M-26: trust proxy は明示設定された LB CIDR / loopback のみに限定（無条件 X-Forwarded-For 信頼禁止）
-app.set('trust proxy', process.env.TRUST_PROXY_CIDRS || 'loopback');
+// M-26: trust proxy は明示設定された LB CIDR / loopback / 固定ホップ数のみに限定（無条件 X-Forwarded-For 信頼禁止）
+const rawTrustProxy = String(process.env.TRUST_PROXY_CIDRS || 'loopback').trim();
+const parsedTrustProxy = /^\d+$/.test(rawTrustProxy) ? Number.parseInt(rawTrustProxy, 10) : rawTrustProxy;
+app.set('trust proxy', parsedTrustProxy);
 
 // ZTA CORS allowlist (Origin-restricted, no wildcard credentials)
 const configuredOrigins = String(
