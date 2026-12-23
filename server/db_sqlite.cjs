@@ -346,6 +346,53 @@ function initDb() {
     db.run("ALTER TABLE user_passkeys ADD COLUMN revoked_by TEXT", () => {});
     db.run("ALTER TABLE user_passkeys ADD COLUMN revoke_reason TEXT", () => {});
 
+    // Migrate legacy v1.x passkey records (SPKI format / missing passkey_id & credential_id_hash)
+    // so Ops & users receive clear re-enrollment guidance instead of opaque 401 failures
+    db.all(
+        `SELECT p.id, p.user_id, p.credential_id, p.device_name, p.device_label, u.user_uuid
+           FROM user_passkeys p
+           LEFT JOIN users u ON CAST(u.id AS TEXT) = CAST(p.user_id AS TEXT)
+          WHERE p.passkey_id IS NULL OR p.credential_id_hash IS NULL`,
+        [],
+        (err, legacyRows) => {
+            if (err || !Array.isArray(legacyRows) || legacyRows.length === 0) return;
+            const nowIso = new Date().toISOString();
+            legacyRows.forEach((row) => {
+                if (!row.credential_id) return;
+                let credHash = null;
+                try {
+                    const rawBuf = Buffer.from(String(row.credential_id), 'base64url');
+                    credHash = crypto.createHash('sha256').update(rawBuf).digest('hex');
+                } catch (_) {
+                    return;
+                }
+                const newPasskeyId = crypto.randomUUID();
+                const resolvedUserId = row.user_uuid || String(row.user_id);
+                const baseLabel = (row.device_name && String(row.device_name).trim())
+                    || (row.device_label && String(row.device_label).trim())
+                    || 'Legacy v1.x Passkey';
+                const resolvedLabel = baseLabel.includes('v1.x')
+                    ? baseLabel
+                    : `${baseLabel} (v1.x 旧形式・要再登録)`;
+                db.run(
+                    `UPDATE user_passkeys
+                        SET passkey_id = COALESCE(passkey_id, ?),
+                            tenant_id = COALESCE(tenant_id, ?),
+                            user_id = ?,
+                            credential_id_hash = COALESCE(credential_id_hash, ?),
+                            device_label = ?,
+                            status = 'REVOKED',
+                            revoked_at = COALESCE(revoked_at, ?),
+                            revoke_reason = COALESCE(revoke_reason, 'LEGACY_V1_MIGRATION_REENROLL_REQUIRED')
+                      WHERE id = ?`,
+                    [newPasskeyId, DEFAULT_TENANT_ID, resolvedUserId, credHash, resolvedLabel, nowIso, row.id],
+                    () => {}
+                );
+            });
+            console.log(`[DB Migration] Marked ${legacyRows.length} legacy v1.x passkey record(s) as REVOKED (LEGACY_V1_MIGRATION_REENROLL_REQUIRED).`);
+        }
+    );
+
     db.run(`CREATE TABLE IF NOT EXISTS deep_research_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER,

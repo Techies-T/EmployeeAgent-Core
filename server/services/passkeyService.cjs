@@ -1340,6 +1340,15 @@ function createPasskeyService(deps = {}) {
 
         // 3. クレデンシャル状態確認
         if (credentialRow.status !== 'ACTIVE') {
+            if (credentialRow.revoke_reason === 'LEGACY_V1_MIGRATION_REENROLL_REQUIRED') {
+                console.warn(`[PasskeyAuth] Rejected legacy v1.x passkey (passkey_id=${credentialRow.passkey_id}, hash=${String(credentialRow.credential_id_hash || '').slice(0, 12)})`);
+                throw new PasskeySecurityError(
+                    403,
+                    'LEGACY_V1_PASSKEY_REENROLL_REQUIRED',
+                    '旧バージョン（v1.x）で登録されたパスキーが選択されました。端末のパスワード管理アプリから古いパスキーを削除し、Google ログイン後に新しいパスキーを再登録してください。'
+                );
+            }
+            console.warn(`[PasskeyAuth] Rejected non-active passkey (status=${credentialRow.status}, passkey_id=${credentialRow.passkey_id})`);
             throw new PasskeySecurityError(
                 403,
                 credentialRow.status === 'FROZEN_CLONE_SUSPECTED' ? 'PASSKEY_CLONE_FROZEN' : 'PASSKEY_REVOKED',
@@ -1558,6 +1567,7 @@ function createPasskeyService(deps = {}) {
                 }
 
                 if (!credRow) {
+                    console.warn(`[PasskeyAuth] Login failed: CREDENTIAL_NOT_FOUND (tenant=${tenantId}, cred_hash=${credIdHash.slice(0, 12)})`);
                     // アカウント列挙防止のため統一エラーメッセージ
                     throw new PasskeySecurityError(401, 'AUTH_FAILED', '認証に失敗しました。');
                 }
