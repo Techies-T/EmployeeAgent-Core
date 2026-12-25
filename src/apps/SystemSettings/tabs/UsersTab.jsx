@@ -456,8 +456,9 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                 body: JSON.stringify({ role: newRoleString })
             });
             if (!res.ok) {
+                const errData = await res.json().catch(() => ({}));
                 fetchUsersList();
-                alert('Failed to update role');
+                alert(errData.error || errData.message || 'Failed to update role');
             }
         } catch (e) { console.error(e); }
     };

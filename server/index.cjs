@@ -3410,9 +3410,22 @@ app.put('/api/users/:id/role', requireAuth, async (req, res) => {
         return res.status(400).json({ error: 'ユーザー ID が不正です。', code: 'INVALID_USER_ID' });
     }
     if (targetNumericId === Number(req.user.id)) {
-        const msg = '職務分掌（SoD）違反: 自身のロール変更は禁止されています。';
-        await recordRoleDeny('SOD_SELF_ESCALATION_BLOCKED', msg);
-        return res.status(403).json({ error: msg, code: 'SOD_SELF_ESCALATION_BLOCKED' });
+        // Solo モード（1人 PoC / テスト導入）に限り、iam-admin / root-breakglass による非特権業務ロールの自己付与・解除を許可。
+        // Enterprise Strict モードでは職務分掌（SoD）により厳格に全面禁止。
+        let currentOpMode = 'enterprise_strict';
+        try {
+            const tenantRow = await db.withRlsTransaction('ea_app_role', { tenant_id: tenantId, actor_id: actorUuid }, async (tx) => (
+                tx.get('SELECT operation_mode FROM tenants WHERE tenant_id = ?', [tenantId])
+            ));
+            if (tenantRow?.operation_mode) {
+                currentOpMode = String(tenantRow.operation_mode).toLowerCase();
+            }
+        } catch (_) {}
+        if (currentOpMode !== 'solo') {
+            const msg = '職務分掌（SoD）違反: Enterprise Strict モードでは自身のロール変更は禁止されています。別の iam-admin により付与してください。';
+            await recordRoleDeny('SOD_SELF_ESCALATION_BLOCKED', msg);
+            return res.status(403).json({ error: msg, code: 'SOD_SELF_ESCALATION_BLOCKED' });
+        }
     }
     const PRIVILEGED_CONTROL_ROLES = new Set([
         'admin', 'root-breakglass', 'iam-admin', 'pdp-admin', 'audit-admin',

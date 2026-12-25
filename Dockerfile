@@ -12,6 +12,9 @@ COPY . .
 # Build the Vite frontend application
 RUN npm run build
 
+# Remove devDependencies (vite, eslint, etc.) before copying node_modules into production stage
+RUN npm prune --omit=dev
+
 # Stage 2: Production environment
 FROM node:24-alpine
 
