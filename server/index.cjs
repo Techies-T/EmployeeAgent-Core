@@ -6587,8 +6587,40 @@ app.use('/api/core/host', createCoreHostRouter({
 app.use('/plugin-proxy/:widgetId', requireAuth, async (req, res) => {
     const { widgetId } = req.params;
     try {
-        const allowedWidgets = req.user?.allowed_widgets || [];
-        const effLevel = await ztaPdpService.evaluateUserWidgetLevel(req.user, widgetId);
+        let rbacPolicies;
+        try {
+            const rawPdp = JSON.parse(await db.getSetting('RBAC_POLICIES') || '{}');
+            rbacPolicies = ztaPdpService.hydrateAllPolicies(rawPdp);
+        } catch (e) {
+            rbacPolicies = ztaPdpService.hydrateAllPolicies({});
+        }
+
+        const userDbRow = await new Promise((resolve) => {
+            db.get(
+                "SELECT id, user_uuid, email, name, role, native_language FROM users WHERE id = ?",
+                [req.user.id],
+                (err, row) => resolve(err ? null : row)
+            );
+        });
+
+        // M-19 / ZSP: Always include 'user' and ONLY allow non-privileged business roles (e.g., 'data_analyst').
+        // Admin, *-pdp-editor, root-breakglass, and roles containing privileged actions are strictly excluded.
+        const rawCandidateRoles = [userDbRow?.role, req.user?.assumed_role].filter(Boolean).join(',');
+        const businessRoles = resolveEffectiveBusinessRoles(rawCandidateRoles, rbacPolicies);
+        const evalRoles = Array.from(new Set([
+            ...businessRoles,
+            ...(req.user?.assumed_role ? [req.user.assumed_role] : [])
+        ]));
+        const allowedWidgetsSet = new Set(req.user?.allowed_widgets || []);
+        evalRoles.forEach((roleName) => {
+            const pol = rbacPolicies[roleName] || {};
+            (pol.allowed_widgets || []).forEach((w) => allowedWidgetsSet.add(w));
+        });
+        const allowedWidgets = allowedWidgetsSet.has('*') ? ['*'] : Array.from(allowedWidgetsSet);
+        const effLevel = await ztaPdpService.evaluateUserWidgetLevel(
+            { ...req.user, role: evalRoles.join(',') },
+            widgetId
+        );
         const hasPerm = (allowedWidgets.includes('*') || allowedWidgets.includes(`app:${widgetId}`)) && effLevel !== 'none';
         if (!hasPerm) {
             return res.status(403).json({ error: `ZTA Policy Denied: Access to plugin '${widgetId}' is not permitted.` });
@@ -6632,21 +6664,27 @@ app.use('/plugin-proxy/:widgetId', requireAuth, async (req, res) => {
 
         // M-34: Always discard incoming user Authorization header before forwarding to third-party plugin upstream;
         // always mint a fresh minimal-scope ephemeral widget token instead.
+        // M-19 / ZSP: Carry ONLY non-privileged business roles resolved from RBAC_POLICIES (never admin / *-pdp-editor /
+        // root-breakglass / privileged actions) so downstream /api/core/host/mcp/* evaluates the user's business MCP scopes.
+        const resolvedEmail = userDbRow?.email || req.user.email || '';
+        const resolvedName = userDbRow?.name || req.user.name || '';
         const ephemeralToken = jwt.sign(
             {
-                sub: req.user.user_uuid || String(req.user.id),
+                sub: userDbRow?.user_uuid || req.user.user_uuid || String(req.user.id),
                 iss: 'ea-core',
                 userId: req.user.id,
+                ...(resolvedEmail ? { email: resolvedEmail } : {}),
+                ...(resolvedName ? { name: resolvedName } : {}),
                 aud: `app:${widgetId}`,
                 typ: 'agent_token',
                 widgetId,
                 widget_level: effLevel,
-                native_language: req.user.native_language || 'ja',
-                role: 'user',
+                native_language: userDbRow?.native_language || req.user.native_language || 'ja',
+                role: businessRoles.join(','),
                 type: 'agent_token'
             },
             sessionService.getJwtSecret(),
-            { algorithm: 'HS256', expiresIn: '2m' }
+            { algorithm: 'HS256', expiresIn: '15m' }
         );
         const authHeader = `Bearer ${ephemeralToken}`;
 
