@@ -1940,7 +1940,7 @@ app.get('/api/auth/me', (req, res) => {
                 }
                 rbacPolicies = ztaPdpService.hydrateAllPolicies(rbacPolicies);
 
-                const roles = ['user'];
+                const roles = resolveEffectiveBusinessRoles(user.role, rbacPolicies);
                 let allowed_widgets_set = new Set();
                 let allowed_actions_set = new Set();
                 let allowed_models_set = new Set();
@@ -2177,6 +2177,44 @@ app.post('/api/auth/session-lock', requireAuthAllowLocked, (req, res) => {
     });
 });
 
+// Helper: M-19 Zero Standing Privileges compliant business-role resolver.
+// Always includes 'user' and ONLY allows non-privileged business roles (e.g., 'data_analyst')
+// explicitly defined in RBAC_POLICIES without any privileged admin/management actions.
+const ZSP_PRIVILEGED_ACTIONS = new Set([
+    '*',
+    'action:manage_users',
+    'action:manage_roles',
+    'action:manage_pdp',
+    'action:manage_mcp_servers',
+    'action:manage_system_settings',
+    'action:view_audit_logs'
+]);
+const ZSP_BLOCKED_ROLE_NAMES = new Set([
+    'admin',
+    'iam-admin',
+    'pdp-admin',
+    'audit-admin',
+    'mcp-admin',
+    'knowledge-admin',
+    'root-breakglass'
+]);
+
+function resolveEffectiveBusinessRoles(rawRoleStr, rbacPolicies = {}) {
+    const out = new Set(['user']);
+    if (!rawRoleStr || typeof rawRoleStr !== 'string') return Array.from(out);
+    const parts = rawRoleStr.split(',').map((r) => r.trim()).filter(Boolean);
+    for (const r of parts) {
+        if (r === 'user') continue;
+        if (r.includes('admin') || r.endsWith('-pdp-editor') || ZSP_BLOCKED_ROLE_NAMES.has(r)) continue;
+        const pol = rbacPolicies && rbacPolicies[r];
+        if (!pol || typeof pol !== 'object') continue;
+        const actions = Array.isArray(pol.allowed_actions) ? pol.allowed_actions : [];
+        if (actions.some((a) => ZSP_PRIVILEGED_ACTIONS.has(a))) continue;
+        out.add(r);
+    }
+    return Array.from(out);
+}
+
 // Helper to build unlocked user payload with RBAC permissions (rv-2 N-9: Zero Standing Privileges — never mint '*' / admin from users.role)
 async function buildUnlockedUserPayload(userRow) {
     let rbacPolicies;
@@ -2185,7 +2223,7 @@ async function buildUnlockedUserPayload(userRow) {
     } catch (e) {
         rbacPolicies = {};
     }
-    const roles = ['user'];
+    const roles = resolveEffectiveBusinessRoles(userRow?.role, rbacPolicies);
     const allowed_widgets_set = new Set();
     const allowed_actions_set = new Set();
     const allowed_pods_set = new Set();
@@ -2514,8 +2552,8 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
         // Check DB to make sure user still exists and get latest details
         const lookupByUuid = Boolean(!decoded.id && (decoded.user_id || decoded.sub));
         const lookupSql = lookupByUuid
-            ? "SELECT id, user_uuid, native_language FROM users WHERE user_uuid = ?"
-            : "SELECT id, user_uuid, native_language FROM users WHERE id = ?";
+            ? "SELECT id, user_uuid, role, native_language FROM users WHERE user_uuid = ?"
+            : "SELECT id, user_uuid, role, native_language FROM users WHERE id = ?";
         const lookupParam = lookupByUuid ? (decoded.user_id || decoded.sub) : decoded.id;
         db.get(lookupSql, [lookupParam], async (dbErr, row) => {
             if (dbErr || !row) {
@@ -2538,7 +2576,7 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
                 rbacPolicies = ztaPdpService.hydrateAllPolicies({});
             }
 
-            const roles = ['user'];
+            const roles = resolveEffectiveBusinessRoles(row.role, rbacPolicies);
             const assumedHeader = typeof req.headers['x-assumed-role-token'] === 'string'
                 ? req.headers['x-assumed-role-token'].trim()
                 : null;
@@ -2594,7 +2632,7 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
                     widget_level: resolvedWidgetLevel,
                     allowed_actions: Array.from(allowed_actions_set),
                     native_language: row.native_language || 'ja',
-                    role: row.role,
+                    role: roles.join(','),
                     type: 'agent_token'
                 },
                 sessionService.getJwtSecret(),
@@ -2757,7 +2795,7 @@ function requireAgentOrUserAuth(req, res, next) {
             }
             rbacPolicies = ztaPdpService.hydrateAllPolicies(rbacPolicies);
             
-            const roles = ['user'];
+            const roles = resolveEffectiveBusinessRoles(row.role, rbacPolicies);
             const allowed_widgets_set = new Set();
             const allowed_actions_set = new Set();
             let hasWildcardModels = false;

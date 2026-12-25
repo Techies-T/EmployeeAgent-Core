@@ -65,12 +65,24 @@ function createCoreHostRouter(helpers = {}) {
                 widgetId: widgetId || 'host-internal',
                 levelRank: rank
             };
-            // Populate req.user with Zero Standing Privileges (always base 'user')
+            // Populate req.user with Zero Standing Privileges (always base 'user' + non-privileged business roles only)
+            const rawDecodedRoles = typeof decoded.role === 'string'
+                ? decoded.role.split(',').map((r) => r.trim()).filter(Boolean)
+                : [];
+            const safeBusinessRoles = Array.from(new Set([
+                'user',
+                ...rawDecodedRoles.filter((r) => (
+                    r !== 'user' &&
+                    !r.includes('admin') &&
+                    !r.endsWith('-pdp-editor') &&
+                    r !== 'root-breakglass'
+                ))
+            ]));
             req.user = {
                 id: decoded.userId || decoded.sub,
                 email: decoded.email || null,
                 name: decoded.name || null,
-                role: 'user',
+                role: safeBusinessRoles.join(','),
                 base_role: 'user',
                 allowed_actions: [],
                 native_language: decoded.native_language || 'ja'

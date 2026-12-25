@@ -204,8 +204,18 @@ const ZtaPolicyMatrixTab = ({
                     scopedMatrix[rk] = {
                         name: rv?.name || rk,
                         ...(targetDomain === 'mcp'
-                            ? { mcp_scopes: rv?.mcp_scopes || [], mcp_rules: rv?.mcp_rules || {} }
-                            : { allowed_rag_folders: rv?.allowed_rag_folders || [] }),
+                            ? {
+                                mcp_scopes: rv?.mcp_scopes || [],
+                                mcp_rules: rv?.mcp_rules || {},
+                                widget_levels: rv?.widget_levels || undefined,
+                                allowed_widgets: Array.isArray(rv?.allowed_widgets) ? rv.allowed_widgets : undefined,
+                                allowed_models: Array.isArray(rv?.allowed_models) ? rv.allowed_models : undefined
+                            }
+                            : {
+                                allowed_rag_folders: rv?.allowed_rag_folders || [],
+                                widget_levels: rv?.widget_levels || undefined,
+                                allowed_widgets: Array.isArray(rv?.allowed_widgets) ? rv.allowed_widgets : undefined
+                            }),
                         grants: (Array.isArray(rv?.grants) ? rv.grants : []).filter((g) => g?.resource_type === allowedResourceType)
                     };
                 }
@@ -512,10 +522,17 @@ const ZtaPolicyMatrixTab = ({
             });
         }
 
+        const currentAllowedWidgets = Array.isArray(currentRole.allowed_widgets) ? [...currentRole.allowed_widgets] : [];
+        const widgetKey = `app:${widgetId}`;
+        const nextAllowedWidgets = newWidgetLevel === 'none'
+            ? currentAllowedWidgets.filter((w) => w !== widgetKey && w !== widgetId)
+            : Array.from(new Set([...currentAllowedWidgets, widgetKey]));
+
         savePdpToServer({
             ...pdpPolicies,
             [selectedRoleKey]: {
                 ...currentRole,
+                allowed_widgets: nextAllowedWidgets,
                 widget_levels: {
                     ...(currentRole.widget_levels || {}),
                     [widgetId]: newWidgetLevel

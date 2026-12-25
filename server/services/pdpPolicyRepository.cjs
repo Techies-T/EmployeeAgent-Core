@@ -160,6 +160,23 @@ async function syncMatrixDomainToRuntimePep(domain, policyDocument, { isDelete =
                     target.allowed_rag_folders = roleObj.allowed_rag_folders;
                 }
             }
+            if (roleObj.widget_levels && typeof roleObj.widget_levels === 'object') {
+                target.widget_levels = { ...(target.widget_levels || {}), ...roleObj.widget_levels };
+                const currentWidgets = new Set(Array.isArray(target.allowed_widgets) ? target.allowed_widgets : []);
+                for (const [wId, lvl] of Object.entries(roleObj.widget_levels)) {
+                    const key = String(wId).startsWith('app:') ? String(wId) : `app:${wId}`;
+                    if (lvl && lvl !== 'none') {
+                        currentWidgets.add(key);
+                    } else {
+                        currentWidgets.delete(key);
+                        currentWidgets.delete(String(wId));
+                    }
+                }
+                target.allowed_widgets = Array.from(currentWidgets);
+            }
+            if (domain === 'mcp' && Array.isArray(roleObj.allowed_models) && roleObj.allowed_models.length > 0) {
+                target.allowed_models = roleObj.allowed_models.filter((m) => typeof m === 'string' && m !== '*');
+            }
             const preservedGrants = (Array.isArray(target.grants) ? target.grants : []).filter((g) => {
                 if (g?.resource_type !== allowedResourceType) return true;
                 if (domain === 'mcp' && wsServerIds) {
