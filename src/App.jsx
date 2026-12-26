@@ -123,10 +123,26 @@ const App = () => {
         });
     }, []);
 
+    const trySilentRefreshRef = useRef(null);
+
     const syncActiveRole = useCallback(async () => {
         if (!userRef.current) return null;
         try {
-            const res = await privilegedFetch('/api/auth/active-role');
+            let res = await privilegedFetch('/api/auth/active-role');
+            if (res.status === 401) {
+                const errProbe = await res.clone().json().catch(() => ({}));
+                const isAssumedRoleErr = [
+                    'INVALID_ASSUMED_ROLE_TOKEN',
+                    'ROLE_SESSION_EXPIRED',
+                    'ROLE_SESSION_REVOKED'
+                ].includes(errProbe?.code);
+                if (!isAssumedRoleErr && errProbe?.code !== 'SESSION_LOCKED' && typeof trySilentRefreshRef.current === 'function') {
+                    const refreshed = await trySilentRefreshRef.current();
+                    if (refreshed?.ok) {
+                        res = await privilegedFetch('/api/auth/active-role');
+                    }
+                }
+            }
             if (!res.ok) {
                 if (res.status === 401 || res.status === 403) {
                     clearAssumedRoleToken();
@@ -240,6 +256,10 @@ const App = () => {
         }
         return refreshInFlightRef.current;
     }, []);
+
+    useEffect(() => {
+        trySilentRefreshRef.current = trySilentRefresh;
+    }, [trySilentRefresh]);
 
     // グローバル fetch インターセプター (C-4 準拠):
     //  - x-assumed-role-token の自動付与および window.__eaOriginalFetch 露出は完全に廃止
@@ -550,23 +570,27 @@ const App = () => {
         const activityEvents = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'wheel', 'click'];
         activityEvents.forEach(evt => window.addEventListener(evt, updateActivity, { passive: true }));
 
-        const intervalId = setInterval(() => {
+        const intervalId = setInterval(async () => {
             const now = Date.now();
             if (evaluateIdleState(now, 'idle_interval_timer')) {
                 return;
             }
             const wasActive = hasRecentActivityRef.current;
             hasRecentActivityRef.current = false;
-            checkSession(true, wasActive);
-            syncActiveRole();
+            const loggedIn = await checkSession(true, wasActive);
+            if (loggedIn) {
+                await syncActiveRole();
+            }
         }, SESSION_CHECK_INTERVAL_MS);
 
-        const handleVisibilityChange = () => {
+        const handleVisibilityChange = async () => {
             if (document.visibilityState === 'visible') {
                 const now = Date.now();
                 if (!evaluateIdleState(now, 'visibility_resume_after_idle')) {
-                    checkSession(true, false);
-                    syncActiveRole();
+                    const loggedIn = await checkSession(true, false);
+                    if (loggedIn) {
+                        await syncActiveRole();
+                    }
                 }
             }
         };
