@@ -3,6 +3,58 @@
 本プロジェクトのすべての主要な変更履歴は本ファイルに記録されます。
 フォーマットは [Keep a Changelog](https://keepachangelog.com/ja/1.0.0/) に準拠し、バージョン番号は [セマンティック バージョニング](https://semver.org/lang/ja/) に従います。
 
+## [EA-Core v2.0.0-beta.3] - 2026-12-26
+
+### 🔧 Change Role セッション安定化・業務ロール PDP 反映・IAM パスキー管理 ＆ コンテナ脆弱性ゼロ化
+
+#### 🔐 認証・Change Role・IAM パスキー運用強化
+- **Change Role 早期解除バグ修正 (`src/App.jsx`)**:
+  - 通常 Access Token（10 分 TTL）の期限切れ時に、`checkSession()` とリフレッシュ除外だった `syncActiveRole()` が並列実行されて 30 分 Change Role セッションまで巻き添え解除される競合バグを修正（直列化＋通常 401 時のサイレントリフレッシュリトライ）。
+- **IAM 管理者向けパスキー「一時ロック → ロック解除 / 失効（削除）」ワークフロー実装 (`server/services/passkeyService.cjs`, `server/routes/passkeyAuth.cjs`, `src/apps/SystemSettings/tabs/UsersTab.jsx`, `src/apps/SystemSettings/tabs/GeneralTab.jsx`)**:
+  - `LOCKED` ステータスおよび `POST /api/auth/passkey/:id/{lock,unlock}` API を新設（`iam-admin` / `root-breakglass` の Change Role ＋パスキー署名必須・ロック時に関連セッション即時失効・WORM 監査ログ記録）。
+  - 誤削除防止のため、Users タブ上で `ACTIVE` →「一時ロック」、`LOCKED` →「ロック解除」または「失効（削除）」の 2 段階順序に統一。
+- **Solo モードの非特権業務ロール自己付与許可 ＆ エラー詳細表示 (`server/index.cjs`, `src/apps/SystemSettings/tabs/UsersTab.jsx`)**:
+  - テスト導入・1 人 PoC 向けの Solo モードに限り、`iam-admin` Change Role 中の非特権業務ロール（`data_analyst` 等）の自己付与・解除を許可（Enterprise Strict モードでは従来どおり職務分掌 SoD 違反として厳格拒否）。
+
+#### 🔌 ZTA PDP 業務ロール評価 ＆ プラグインプロキシ修正
+- **非特権業務ロール（`data_analyst` 等）の正規 PDP 評価 (`server/index.cjs`, `server/routes/coreHostApi.cjs`)**:
+  - Zero Standing Privileges（`admin` 系の常時特権排除）を維持したまま、`data_analyst` 等の非特権業務ロールを `/api/auth/me`・`/api/auth/token-exchange`・`/plugin-proxy/:widgetId`・Core Host API へ正規反映。
+  - `/plugin-proxy/:widgetId` の M-34 `ephemeralToken` が `role: 'user'` 固定になっていた不具合を修正し、非特権ビジネスロール・`email` / `name`・`15m` TTL を引き継ぐよう改善（MCP 5 サーバー / 17 ツール接続および ZTA-MCP-Gateway 監査ログへのユーザー帰属を復元）。
+- **ZTA PDP マトリクス保存同期修正 (`src/apps/SystemSettings/tabs/ZtaPolicyMatrixTab.jsx`, `server/services/pdpPolicyRepository.cjs`)**:
+  - PDP 権限マトリクス画面で変更したウィジェット基本権限（`widget_levels` / `allowed_widgets`）および利用許可 AI モデル（`allowed_models`）が `/api/pdp/policies` 保存時に欠落せず `RBAC_POLICIES` へ同期されるよう修正。
+
+#### 🛡️ コンテナイメージ脆弱性対策 ＆ 軽量化 (`Dockerfile`, `package.json`, `package-lock.json`)
+- 本番ステージ前に `npm prune --omit=dev` を追加し、`vite`・`eslint` 等の開発依存を本番コンテナから完全除外。
+- `tar`（`^8.0.2`）・`parse5`（`^8.1.1`）・`vite`（`^7.3.8`）へ更新し、Trivy / `npm audit` で CRITICAL 0 / HIGH 0 を達成。
+
+---
+
+## [EA-Core v2.0.0-beta.2] - 2026-12-23
+
+### 🔑 旧 v1.x パスキー自動移行 ＆ 明確な再登録案内
+- **起動時自動マイグレーション (`server/db_sqlite.cjs`)**:
+  - v1.3 以前の旧形式パスキー（`passkey_id IS NULL` / SPKI 形式）を起動時に自動検知し、`credential_id_hash`・`user_uuid` を補完したうえで `REVOKED`（`LEGACY_V1_MIGRATION_REENROLL_REQUIRED`）へ自動移行。
+- **Ops ＆ ユーザー向けエラー案内強化 (`server/services/passkeyService.cjs`)**:
+  - 旧 v1.x パスキーがログインに選択された場合、一律 401 ではなく「旧バージョン（v1.x）で登録されたパスキーが選択されました…」の明確な再登録ガイドを返却し、サーバーログにも原因コードを出力。
+
+---
+
+## [EA-Core v2.0.0-beta.1] - 2026-12-16
+
+### 🛡️ ZTA メジャー刷新（最小権限・Change Role・Permission Boundary・PDP/JIT・WORM 監査・WebAuthn パスキー・C-2 ゼロ露出 AI プロキシ）
+- **最小権限（Zero Standing Privileges）＆ Change Role / Permission Boundary / JIT リース**:
+  - 常時 `admin` を廃止し、パスキー署名（7 要素コンテキスト結合 `reauth_proof`）付きの時限 Change Role、Permission Boundary（権限上限）、Enterprise Strict 時の 4-eyes 承認・ワークスペース境界分離を導入。
+- **WORM 改ざん検知付き専用監査コンソール (`src/apps/AuditConsole/`)**:
+  - ハッシュチェーン検証・外部アンカー・CSV/JSON エクスポート・Change Role / DENY クイック監視・ZTA-MCP-Gateway 監査ログ統合ビューを実装。
+- **WebAuthn / FIDO2 パスキー認証刷新 (`server/services/passkeyService.cjs`, `server/services/sessionService.cjs`)**:
+  - Discoverable パスキー一次ログイン、署名検証先行クローン検知・即時凍結、Refresh Token Rotation / Reuse Detection、DPoP 端末鍵バインド付き 4-eyes Recovery Token を実装。
+- **C-2 完全サーバーサイド AI プロキシ化 (`server/routes/coreHostApi.cjs`)**:
+  - 独立プラグインへ平文 API キーを一切渡さず、RFC 8693 Agent JWT 保護のサーバーサイドプロキシ経由で Gemini / Claude を実行するゼロ露出設計へ移行。
+- **CloudFront / リバースプロキシ対応・UI 改善・顧客 AWS Inspector 検出 CVE 対応**:
+  - `TRUST_PROXY_CIDRS` 数値ホップ対応、`WEBAUTHN_RP_ID` / `WEBAUTHN_EXPECTED_ORIGINS` 環境変数化、UI コントラスト自動検査（`scripts/check-ui-contrast.mjs`）、ノーマルチャット透過入力欄復元 ＆ ウィジェット別モデル上書き連動、`cross-spawn` / `proxy-addr` 修正版適用。
+
+---
+
 ## [EA-Core v1.3.0] - 2026-11-24
 
 ### 🗄️ AWS Aurora / RDS (IAM 認証) 統合・証明書来歴ビュー・依存脆弱性ゼロ化
