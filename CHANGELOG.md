@@ -3,6 +3,15 @@
 本プロジェクトのすべての主要な変更履歴は本ファイルに記録されます。
 フォーマットは [Keep a Changelog](https://keepachangelog.com/ja/1.0.0/) に準拠し、バージョン番号は [セマンティック バージョニング](https://semver.org/lang/ja/) に従います。
 
+## [EA-Core v2.0.0-beta.4] - 2026-12-26
+
+### 🔑 パスキーログイン後の強制ログアウト誤検知バグ修正
+- **パスキー認証成功時の `last_active_at` / `status_text` 更新漏れ修正 (`server/routes/passkeyAuth.cjs`)**:
+  - `POST /api/auth/passkey/login/verify` のログイン／ソフトロック解除成功時に `users.last_active_at = NOW()` および `status_text = 'Online'`（`Offline` 時）を確実に更新するよう修正。
+  - これにより、翌日以降のパスキーログインで前日の `last_active_at` が残存し `/api/auth/me` がアイドルタイムアウト超過（3 時間）と誤判定して強制ログアウト・Change Role 解除を引き起こす不具合を解消。
+
+---
+
 ## [EA-Core v2.0.0-beta.3] - 2026-12-26
 
 ### 🔧 Change Role セッション安定化・業務ロール PDP 反映・IAM パスキー管理 ＆ コンテナ脆弱性ゼロ化

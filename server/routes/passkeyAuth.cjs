@@ -278,6 +278,27 @@ function createPasskeyAuthRouter(deps = {}) {
                 });
             }
 
+            // パスキーログイン／ロック解除成功時に users.last_active_at と status_text を更新
+            // （未更新だと前日の last_active_at が残り /api/auth/me がアイドル超過と誤判定して強制ログアウトする）
+            try {
+                const dbMod = require('../db.cjs');
+                const nowIso = new Date().toISOString();
+                if (dbMod && typeof dbMod.run === 'function') {
+                    await new Promise((resolve) => {
+                        dbMod.run(
+                            `UPDATE users
+                                SET last_active_at = ?,
+                                    status_text = CASE WHEN status_text IS NULL OR LOWER(status_text) = 'offline' THEN 'Online' ELSE status_text END
+                              WHERE user_uuid = ? OR CAST(id AS TEXT) = ?`,
+                            [nowIso, String(result.user_id), String(result.user_id)],
+                            () => resolve()
+                        );
+                    });
+                }
+            } catch (_) {
+                // Non-fatal in isolated unit tests without users table
+            }
+
             const secure = sessionServiceMod.isSecureCookieMode(req, env);
             sessionServiceMod.setSessionCookies(res, {
                 accessToken: result.access_token,
