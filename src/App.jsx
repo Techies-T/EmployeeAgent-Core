@@ -365,26 +365,54 @@ const App = () => {
             });
         }
 
+        const wasAlreadyLocked = isSessionLockedRef.current;
         isSessionLockedRef.current = true;
         setIsSessionLocked(true);
-        setLockCycleCount(cycle);
+        setLockCycleCount((prev) => (wasAlreadyLocked ? Math.max(prev, cycle) : cycle));
 
         if (userRef.current) {
-            userRef.current = {
-                ...userRef.current,
-                status_text: 'Offline',
-                session_locked: true,
-                assumed_role: null,
-                role_session_id: null,
-                jit_lease_id: null,
-                domain_scope: null,
-                role_expires_at: null,
-                ...(typeof hasPasskeys === 'boolean' ? { hasPasskeys } : {})
-            };
+            const cur = userRef.current;
+            const nextHasPasskeys = typeof hasPasskeys === 'boolean' ? hasPasskeys : cur.hasPasskeys;
+            if (
+                cur.status_text !== 'Offline' ||
+                cur.session_locked !== true ||
+                cur.assumed_role !== null ||
+                cur.role_session_id !== null ||
+                cur.jit_lease_id !== null ||
+                cur.domain_scope !== null ||
+                cur.role_expires_at !== null ||
+                cur.hasPasskeys !== nextHasPasskeys
+            ) {
+                userRef.current = {
+                    ...cur,
+                    status_text: 'Offline',
+                    session_locked: true,
+                    assumed_role: null,
+                    role_session_id: null,
+                    jit_lease_id: null,
+                    domain_scope: null,
+                    role_expires_at: null,
+                    ...(typeof hasPasskeys === 'boolean' ? { hasPasskeys } : {})
+                };
+            }
         }
 
         setUser((prev) => {
             if (!prev) return prev;
+            const nextHasPasskeys = typeof hasPasskeys === 'boolean' ? hasPasskeys : prev.hasPasskeys;
+            // 既に同一のソフトロック状態であれば参照をそのまま返し、配下コンポーネントの再描画・再フェッチ連鎖を防ぐ
+            if (
+                prev.status_text === 'Offline' &&
+                prev.session_locked === true &&
+                prev.assumed_role === null &&
+                prev.role_session_id === null &&
+                prev.jit_lease_id === null &&
+                prev.domain_scope === null &&
+                prev.role_expires_at === null &&
+                prev.hasPasskeys === nextHasPasskeys
+            ) {
+                return prev;
+            }
             return {
                 ...prev,
                 status_text: 'Offline',
@@ -398,7 +426,7 @@ const App = () => {
             };
         });
 
-        if (broadcast) {
+        if (broadcast && !wasAlreadyLocked) {
             broadcastSessionEvent({
                 type: 'soft_lock',
                 lockCycle: cycle,

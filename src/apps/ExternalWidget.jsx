@@ -33,6 +33,9 @@ const ExternalWidget = ({ url, title = "External Widget", widgetId = "unknown" }
                     })
                 });
                 
+                if (res.status === 423) {
+                    return;
+                }
                 if (!res.ok) {
                     if (res.status === 403) {
                         throw new Error(`Access Denied: You do not have permission to access ${title}.`);
@@ -88,6 +91,9 @@ const ExternalWidget = ({ url, title = "External Widget", widgetId = "unknown" }
                         })
                     });
 
+                    if (res.status === 423) {
+                        return;
+                    }
                     if (!res.ok) {
                         throw new Error("Failed to re-obtain agent authentication token during silent refresh.");
                     }

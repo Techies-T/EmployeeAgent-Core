@@ -113,6 +113,7 @@ const PluginHostFrame = ({
     }, [directUrl, pluginMeta, cleanWidgetId, subView, pluginParams]);
 
     const exchangeAgentToken = useCallback(async () => {
+        if (user?.session_locked) return null;
         const res = await fetch('/api/auth/token-exchange', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -121,6 +122,10 @@ const PluginHostFrame = ({
                 audience
             })
         });
+        if (res.status === 423) {
+            // ソフトロック中は再試行・エラー連鎖を起こさず静かに中断する
+            return null;
+        }
         if (!res.ok) {
             const errData = await res.json().catch(() => ({}));
             if (res.status === 403) {
@@ -132,7 +137,7 @@ const PluginHostFrame = ({
         agentTokenRef.current = data.access_token;
         setAgentToken(data.access_token);
         return data.access_token;
-    }, [audience, title]);
+    }, [audience, title, user?.session_locked]);
 
     const sendInitContextToIframe = useCallback((tokenToSend) => {
         const win = iframeRef.current?.contentWindow;
@@ -178,13 +183,23 @@ const PluginHostFrame = ({
         }
     }, [cleanWidgetId, widgetLevel, capabilities, user, pluginParams, trustedTargetOrigin]);
 
+    const sendInitContextRef = useRef(sendInitContextToIframe);
     useEffect(() => {
+        sendInitContextRef.current = sendInitContextToIframe;
+    }, [sendInitContextToIframe]);
+
+    const isSessionLocked = Boolean(user?.session_locked);
+
+    useEffect(() => {
+        // ソフトロック中は token-exchange を呼ばない（423 による再描画・無限ループ防止）
+        if (isSessionLocked) return undefined;
         let cancelled = false;
         const initAuth = async () => {
             try {
                 const tok = await exchangeAgentToken();
-                if (!cancelled) {
-                    sendInitContextToIframe(tok);
+                if (!cancelled && tok) {
+                    setError(null);
+                    sendInitContextRef.current(tok);
                 }
             } catch (err) {
                 if (!cancelled) {
@@ -199,7 +214,7 @@ const PluginHostFrame = ({
         return () => {
             cancelled = true;
         };
-    }, [cleanWidgetId, exchangeAgentToken, sendInitContextToIframe]);
+    }, [cleanWidgetId, exchangeAgentToken, isSessionLocked]);
 
     useEffect(() => {
         const handleMessage = async (event) => {
@@ -219,12 +234,13 @@ const PluginHostFrame = ({
 
             // 1. Plugin ready handshake -> deliver current ZTA token & context immediately
             if (data.type === 'EA_PLUGIN_READY') {
+                if (isSessionLocked) return;
                 if (agentTokenRef.current) {
-                    sendInitContextToIframe(agentTokenRef.current);
+                    sendInitContextRef.current(agentTokenRef.current);
                 } else {
                     try {
                         const tok = await exchangeAgentToken();
-                        sendInitContextToIframe(tok);
+                        if (tok) sendInitContextRef.current(tok);
                     } catch (err) {
                         console.error('[PluginHostFrame] Token exchange on ready failed:', err);
                     }
@@ -234,9 +250,10 @@ const PluginHostFrame = ({
 
             // 2. ZTA silent token refresh request
             if (data.type === 'REQUEST_A2A_TOKEN') {
+                if (isSessionLocked) return;
                 try {
                     const freshToken = await exchangeAgentToken();
-                    sendInitContextToIframe(freshToken);
+                    if (freshToken) sendInitContextRef.current(freshToken);
                 } catch (err) {
                     console.error('[PluginHostFrame] Silent token refresh failed:', err);
                 }
@@ -289,11 +306,11 @@ const PluginHostFrame = ({
 
         window.addEventListener('message', handleMessage);
         return () => window.removeEventListener('message', handleMessage);
-    }, [resolvedSrc, cleanWidgetId, pluginMeta, title, onOpen, onPushNotification, exchangeAgentToken, sendInitContextToIframe]);
+    }, [resolvedSrc, cleanWidgetId, pluginMeta, title, onOpen, onPushNotification, exchangeAgentToken, isSessionLocked]);
 
     // Keep user/capability updates synced to live iframe
     useEffect(() => {
-        if (!isLoading && agentToken) {
+        if (!isLoading && agentToken && !isSessionLocked) {
             sendInitContextToIframe(agentToken);
         }
     }, [isLoading, agentToken, sendInitContextToIframe]);

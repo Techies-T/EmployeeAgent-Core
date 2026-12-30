@@ -3,6 +3,17 @@
 本プロジェクトのすべての主要な変更履歴は本ファイルに記録されます。
 フォーマットは [Keep a Changelog](https://keepachangelog.com/ja/1.0.0/) に準拠し、バージョン番号は [セマンティック バージョニング](https://semver.org/lang/ja/) に従います。
 
+## [EA-Core v2.0.0-beta.8] - 2026-12-30
+
+### 🐛 ソフトロック中の `/api/auth/token-exchange` 423 無限ループ（`Failed to fetch` / `ERR_INSUFFICIENT_RESOURCES`）を修正
+- **`PluginHostFrame` のトークン再取得ループ遮断 (`src/components/PluginHostFrame.jsx`, `src/apps/ExternalWidget.jsx`)**:
+  - `sendInitContextToIframe`（`user` 依存）が `useEffect` の依存配列に含まれていたため、ソフトロック時の `user` 更新 → `POST /api/auth/token-exchange` → `423` → `enterSoftLockState` → `user` 新参照生成 → 再実行の無限ループが発生し、ブラウザの接続リソースが枯渇（`net::ERR_INSUFFICIENT_RESOURCES`）してパスキーロック解除が `Failed to fetch` で失敗する不具合を修正。
+  - `sendInitContextRef` で参照を分離し、`user.session_locked` 中は `token-exchange`（初期取得・`EA_PLUGIN_READY`・`REQUEST_A2A_TOKEN`）を実行せず、`423` 応答も静かに中断するよう改善。
+- **`enterSoftLockState` の冪等化 (`src/App.jsx`)**:
+  - すでに同一のソフトロック状態であれば `setUser` が既存の `prev` 参照をそのまま返すよう修正し、ロック中の `423` 受信による不要な再描画・他タブ再ブロードキャスト連鎖を完全に遮断。
+
+---
+
 ## [EA-Core v2.0.0-beta.7] - 2026-12-30
 
 ### 🔑 パスキーロック解除レース修正・背景管理画面 423 抑制 ＆ Built-in Local MCP 接続テスト 401 バグ修正
