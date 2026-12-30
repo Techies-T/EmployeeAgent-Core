@@ -3,6 +3,17 @@
 本プロジェクトのすべての主要な変更履歴は本ファイルに記録されます。
 フォーマットは [Keep a Changelog](https://keepachangelog.com/ja/1.0.0/) に準拠し、バージョン番号は [セマンティック バージョニング](https://semver.org/lang/ja/) に従います。
 
+## [EA-Core v2.0.0-beta.10] - 2026-12-30
+
+### ⏱️ 無操作ソフトロックのデフォルト値を `10分 × 3回 = 計30分` へ変更
+- **デフォルト値変更 (`server/services/sessionIdleService.cjs`, `src/App.jsx`, `src/components/SessionLockModal.jsx`, `src/apps/SystemSettings.jsx`, `src/apps/SystemSettings/tabs/SystemTab.jsx`)**:
+  - 合計自動ログアウト時間（30 分）を維持しつつ、作業中の一時的な無操作による頻繁な Change Role 自動解除を防止するため、既定値を `5分 × 6回` → **`10分 × 3回 = 計30分`** へ変更。
+  - ※ すでに DB（`settings` テーブル）へ明示保存済みの環境では、管理画面「システム設定 → コアシステム認証・ポリシー」から `10分 × 3回` を保存すると即時反映されます。
+- **テスト・マニュアル更新 (`server/tests/session_idle_change_role_separation.test.cjs`, `README.md`, `docs/macosui_system_guide.md`)**:
+  - E2E テストのアサーションおよびマニュアル記載を新既定値（`10分 × 3回 = 計30分`）へ統一。
+
+---
+
 ## [EA-Core v2.0.0-beta.9] - 2026-12-30
 
 ### 📖 マニュアル・ドキュメント更新（無操作ソフトロック／自動ログアウトと Change Role 時限自動復帰の連動仕様）

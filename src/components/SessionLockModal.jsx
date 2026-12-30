@@ -233,8 +233,8 @@ const SessionLockModal = ({
     user,
     config = {},
     lockCycleCount = 1,
-    idleMinutes = 5,
-    maxLockCount = 6,
+    idleMinutes = 10,
+    maxLockCount = 3,
     revokedRole = null,
     onUnlock,
     onLogout

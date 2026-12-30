@@ -13,11 +13,11 @@ const sessionService = require('./sessionService.cjs');
 // - 実操作 API 成功時にインメモリ・ユーザー単位スロットル (30秒) で users.last_active_at を自動更新
 // ============================================================================
 
-const DEFAULT_SESSION_IDLE_MINUTES = 5;
+const DEFAULT_SESSION_IDLE_MINUTES = 10;
 const MIN_SESSION_IDLE_MINUTES = 1;
 const MAX_SESSION_IDLE_MINUTES = 60;
 
-const DEFAULT_SESSION_LOCK_MAX_COUNT = 6;
+const DEFAULT_SESSION_LOCK_MAX_COUNT = 3;
 const MIN_SESSION_LOCK_MAX_COUNT = 1;
 const MAX_SESSION_LOCK_MAX_COUNT = 24;
 

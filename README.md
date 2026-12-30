@@ -1,8 +1,8 @@
-# 🛡️ EmployeeAgent-Core (EA-Core v2.0.0-beta.9)
+# 🛡️ EmployeeAgent-Core (EA-Core v2.0.0-beta.10)
 
 **Zero Trust Architecture (ZTA) 準拠・エンタープライズ AI エージェント デスクトップ OS & モジュラー MCP プラットフォーム**
 
-[![Version](https://img.shields.io/badge/version-EA--Core%202.0.0--beta.9-orange.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-EA--Core%202.0.0--beta.10-orange.svg)](./CHANGELOG.md)
 [![Architecture](https://img.shields.io/badge/Security-Zero%20Trust%20(NIST%20SP%20800--207)-emerald.svg)](#1-ea-core-とは何か--ea-core-でできること)
 [![Protocol](https://img.shields.io/badge/MCP-OAuth%202.0%20JWT%20%2B%20SSE-purple.svg)](#3-同梱-mcp-サンプルデータnpb-プロ野球--デジタル庁-行政手続データ)
 [![SupplyChain](https://img.shields.io/badge/Plugin%20Security-PQC%20Hybrid%20%2B%20Cosign%20OIDC-indigo.svg)](#macosui-community-から移行される方へモジュラー構成への進化)
@@ -20,7 +20,7 @@
 * **Zero Standing Privileges (ZSP)**: 常時 `admin` を廃止し、全ユーザーは平常時 `user`（＋非特権の業務ロール）でログインします。管理操作が必要なときのみ、メニューバーの **Change Role** から対象ロール（`iam-admin`, `pdp-admin`, `audit-admin`, `mcp-admin`, `knowledge-admin`, `root-breakglass`）へ一時昇格します（作業時間上限：`15 / 30 / 60 / 120 分`、`root-breakglass` は最大 30 分）。
 * **Change Role 自動復帰と離席ソフトロック（自動ログアウト）の連動仕様**:
   * **Change Role の有効期限満了**（固定上限）：作業を続けていても指定時間到達で通常権限（`user`）へ自動復帰します。**通常ログインセッションには一切影響せず**（ロックもログアウトもされません）、画面右上に自動復帰トーストが表示されます。
-  * **無操作ソフトロック／自動ログアウト**（スライディング方式）：最後の操作（iframe 内操作・別タブ作業・実操作 API 実行を含む）から `sessionIdleMinutes`（既定 **5 分**、1〜60 分で設定可）経過するとソフトロック画面（HTTP `423 Locked`）となり、`sessionLockMaxCount`（既定 **6 回**、1〜24 回で設定可 → 既定 **計 30 分**）到達で完全自動ログアウトします。
+  * **無操作ソフトロック／自動ログアウト**（スライディング方式）：最後の操作（iframe 内操作・別タブ作業・実操作 API 実行を含む）から `sessionIdleMinutes`（既定 **10 分**、1〜60 分で設定可）経過するとソフトロック画面（HTTP `423 Locked`）となり、`sessionLockMaxCount`（既定 **3 回**、1〜24 回で設定可 → 既定 **計 30 分**）到達で完全自動ログアウトします。
   * **ZTA 安全連動（離席時の特権即時復帰）**: 昇格中に離席してソフトロックが発火した場合、**残り作業時間にかかわらず昇格中の Change Role（および紐付き JIT リース）をサーバー・フロント双方で即時通常権限へ自動復帰（`REVOKED`＋監査記録）** し、ロック画面上にその旨を明記します。管理操作を再開したい場合は、パスキーでロック解除後に再度 Change Role を実行してください（操作を継続している間はソフトロックは発火せず、指定時間まで連続作業可能です）。
 * **Permission Boundary（権限上限）**: 4段階の権限境界（`standard-user-boundary` / `domain-admin-boundary` / `control-admin-boundary` / `breakglass-boundary`）を API 層・DB 層双方で強制適用し、一般ユーザーからの自己昇格を構造的に遮断します。
 * **Solo / Enterprise Strict デュアル運用モード & 4-eyes 二重承認**: 少人数・検証向けの `solo` モードと、本番統制向けの `enterprise_strict` モードを搭載。`enterprise_strict` では統制ロール付与・Boundary 引き上げ・モードダウングレードに第二承認者による **4-eyes 承認** とパスキー再認証を必須化しています。
@@ -125,7 +125,7 @@ flowchart LR
 3. **📚 ナレッジベース（RAG）& 経営会議ブリーフィング連携**
    - MCP クライアントで生成したダッシュボードや分析レポートは、ワンクリックで **プロンプト・使用 AI モデル・消費トークン数（Input/Output/Total）・EA 内共有 URL（`/shared/:uuid`）** のメタデータヘッダー付きでナレッジベースや経営会議アジェンダへ登録できます。
 4. **🔐 エンタープライズ認証・セッションハイジャック検知・無操作ソフトロック／自動ログアウト**
-   - WebAuthn（Passkey / 生体認証）および Google OAuth 2.0 認証、Refresh Token Rotation ＋ Reuse Detection、IP/User-Agent 変化検知、ならびにテナント共通設定可能な無操作ソフトロック＆自動ログアウト（既定：**5 分 × 6 回 ＝ 計 30 分**、離席ロック時は昇格中 Change Role を即時通常復帰）を搭載しています。
+   - WebAuthn（Passkey / 生体認証）および Google OAuth 2.0 認証、Refresh Token Rotation ＋ Reuse Detection、IP/User-Agent 変化検知、ならびにテナント共通設定可能な無操作ソフトロック＆自動ログアウト（既定：**10 分 × 3 回 ＝ 計 30 分**、離席ロック時は昇格中 Change Role を即時通常復帰）を搭載しています。
 
 ---
 

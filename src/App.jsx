@@ -21,11 +21,11 @@ const nativeFetch = typeof window !== 'undefined' && typeof window.fetch === 'fu
     ? window.fetch.bind(window)
     : null;
 
-// ZTA 無操作ソフトロック設定のデフォルトおよび許容範囲（デフォルト: 5分 × 6回 = 計30分で強制ログアウト）
-const DEFAULT_IDLE_MINUTES = 5;
+// ZTA 無操作ソフトロック設定のデフォルトおよび許容範囲（デフォルト: 10分 × 3回 = 計30分で強制ログアウト）
+const DEFAULT_IDLE_MINUTES = 10;
 const MIN_IDLE_MINUTES = 1;
 const MAX_IDLE_MINUTES = 60;
-const DEFAULT_MAX_LOCK_COUNT = 6;
+const DEFAULT_MAX_LOCK_COUNT = 3;
 const MIN_LOCK_COUNT = 1;
 const MAX_LOCK_COUNT = 24;
 // 定期セッション検証間隔 (60秒)

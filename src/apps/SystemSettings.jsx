@@ -111,8 +111,8 @@ const SystemSettings = ({ user, onOpenApp }) => {
     const [localAiHost, setLocalAiHost] = useState('http://localhost:11434');
     const [localAiModel, setLocalAiModel] = useState('gemma4:26b-mlx');
     const [localAiTemperature, setLocalAiTemperature] = useState('0.7');
-    const [sessionIdleMinutes, setSessionIdleMinutes] = useState(5);
-    const [sessionLockMaxCount, setSessionLockMaxCount] = useState(6);
+    const [sessionIdleMinutes, setSessionIdleMinutes] = useState(10);
+    const [sessionLockMaxCount, setSessionLockMaxCount] = useState(3);
 
     // Live Concierge States
     const [geminiLiveAvailableModels, setGeminiLiveAvailableModels] = useState([]);
@@ -350,10 +350,10 @@ const SystemSettings = ({ user, onOpenApp }) => {
                     setDefaultMcpChatSystemInstruction(data.defaultMcpChatSystemInstruction);
                 }
                 if (data.sessionIdleMinutes !== undefined) {
-                    setSessionIdleMinutes(Number(data.sessionIdleMinutes) || 5);
+                    setSessionIdleMinutes(Number(data.sessionIdleMinutes) || 10);
                 }
                 if (data.sessionLockMaxCount !== undefined) {
-                    setSessionLockMaxCount(Number(data.sessionLockMaxCount) || 6);
+                    setSessionLockMaxCount(Number(data.sessionLockMaxCount) || 3);
                 }
                 if (Array.isArray(data.installedWidgets)) {
                     setInstalledWidgets(data.installedWidgets);
@@ -467,8 +467,8 @@ const SystemSettings = ({ user, onOpenApp }) => {
                 payload.localAiTemperature = localAiTemperature;
                 payload.mcpChatSystemInstruction = mcpChatSystemInstruction;
                 payload.mcpChatMaxTurns = mcpChatMaxTurns;
-                payload.sessionIdleMinutes = Math.max(1, Math.min(60, Number(sessionIdleMinutes) || 5));
-                payload.sessionLockMaxCount = Math.max(1, Math.min(24, Number(sessionLockMaxCount) || 6));
+                payload.sessionIdleMinutes = Math.max(1, Math.min(60, Number(sessionIdleMinutes) || 10));
+                payload.sessionLockMaxCount = Math.max(1, Math.min(24, Number(sessionLockMaxCount) || 3));
             }
 
             if (canSeeBase) {
@@ -1341,19 +1341,19 @@ const SystemSettings = ({ user, onOpenApp }) => {
                                                 ⏱️ ZTA ソフトロックまでの無操作時間（分）
                                             </label>
                                             <span className="text-xs font-mono text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
-                                                {sessionIdleMinutes || 5}分
+                                                {sessionIdleMinutes || 10}分
                                             </span>
                                         </div>
                                         <input
                                             type="range"
                                             min="1"
                                             max="60"
-                                            value={sessionIdleMinutes || 5}
+                                            value={sessionIdleMinutes || 10}
                                             onChange={(e) => setSessionIdleMinutes(Number(e.target.value))}
                                             className="w-full accent-indigo-600 cursor-pointer"
                                         />
                                         <p className="text-[11px] text-gray-500 mt-0.5">
-                                            操作している間は自動延長されます。最後の操作からこの分数が経過すると通常セッションの画面を一時ロックし、昇格中の Change Role もセキュリティ保護のため即時通常権限へ自動復帰します（デフォルト: 5分／範囲: 1〜60分）。
+                                            操作している間は自動延長されます。最後の操作からこの分数が経過すると通常セッションの画面を一時ロックし、昇格中の Change Role もセキュリティ保護のため即時通常権限へ自動復帰します（デフォルト: 10分／範囲: 1〜60分）。
                                         </p>
                                     </div>
                                     <div>
@@ -1362,19 +1362,19 @@ const SystemSettings = ({ user, onOpenApp }) => {
                                                 🔒 ZTA セッションロック最大反復回数（無操作 × N回で強制ログアウト）
                                             </label>
                                             <span className="text-xs font-mono text-amber-800 bg-amber-50 px-2 py-0.5 rounded border border-amber-300">
-                                                {sessionIdleMinutes || 5}分 × {sessionLockMaxCount || 6}回 = 計 {(Number(sessionIdleMinutes) || 5) * (Number(sessionLockMaxCount) || 6)}分
+                                                {sessionIdleMinutes || 10}分 × {sessionLockMaxCount || 3}回 = 計 {(Number(sessionIdleMinutes) || 10) * (Number(sessionLockMaxCount) || 3)}分
                                             </span>
                                         </div>
                                         <input
                                             type="range"
                                             min="1"
                                             max="24"
-                                            value={sessionLockMaxCount || 6}
+                                            value={sessionLockMaxCount || 3}
                                             onChange={(e) => setSessionLockMaxCount(Number(e.target.value))}
                                             className="w-full accent-indigo-600 cursor-pointer"
                                         />
                                         <p className="text-[11px] text-gray-500 mt-0.5">
-                                            ※ この設定は「離席時の通常セッション保護（無操作ソフトロック・自動ログアウト）」用です（範囲: 1〜24回）。<strong>Change Role の有効期限（15〜120分・作業中でも時間到達で通常権限へ自動復帰し通常セッションは継続）とは独立</strong>した仕組みです。
+                                            ※ この設定は「離席時の通常セッション保護（無操作ソフトロック・自動ログアウト）」用です（デフォルト: 3回／範囲: 1〜24回）。<strong>Change Role の有効期限（15〜120分・作業中でも時間到達で通常権限へ自動復帰し通常セッションは継続）とは独立</strong>した仕組みです。
                                         </p>
                                     </div>
                                 </div>

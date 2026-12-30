@@ -37,9 +37,9 @@ const SystemTab = ({
     setLocalAiModel,
     localAiTemperature,
     setLocalAiTemperature,
-    sessionIdleMinutes = 5,
+    sessionIdleMinutes = 10,
     setSessionIdleMinutes,
-    sessionLockMaxCount = 6,
+    sessionLockMaxCount = 3,
     setSessionLockMaxCount
 }) => {
     const filteredClaudeModels = (claudeModels || []).filter(model =>
@@ -300,7 +300,7 @@ const SystemTab = ({
                                 <span>ZTA セッションロック・強制ログアウト設定</span>
                             </label>
                             <span className="text-[11px] font-mono text-amber-800 bg-amber-50 px-2 py-0.5 rounded border border-amber-300">
-                                {sessionIdleMinutes || 5}分 × {sessionLockMaxCount || 6}回 = 計 {(Number(sessionIdleMinutes) || 5) * (Number(sessionLockMaxCount) || 6)}分 ({(((Number(sessionIdleMinutes) || 5) * (Number(sessionLockMaxCount) || 6)) / 60).toFixed(1)}時間)
+                                {sessionIdleMinutes || 10}分 × {sessionLockMaxCount || 3}回 = 計 {(Number(sessionIdleMinutes) || 10) * (Number(sessionLockMaxCount) || 3)}分 ({(((Number(sessionIdleMinutes) || 10) * (Number(sessionLockMaxCount) || 3)) / 60).toFixed(1)}時間)
                             </span>
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -312,7 +312,7 @@ const SystemTab = ({
                                     type="number"
                                     min="1"
                                     max="60"
-                                    value={sessionIdleMinutes ?? 5}
+                                    value={sessionIdleMinutes ?? 10}
                                     onChange={(e) => {
                                         const val = parseInt(e.target.value, 10);
                                         if (setSessionIdleMinutes) {
@@ -330,7 +330,7 @@ const SystemTab = ({
                                     type="number"
                                     min="1"
                                     max="24"
-                                    value={sessionLockMaxCount ?? 6}
+                                    value={sessionLockMaxCount ?? 3}
                                     onChange={(e) => {
                                         const val = parseInt(e.target.value, 10);
                                         if (setSessionLockMaxCount) {
@@ -342,7 +342,7 @@ const SystemTab = ({
                             </div>
                         </div>
                         <p className="text-[11px] text-gray-600">
-                            ※ 操作している間は自動延長されます。デフォルトは <strong>5分 × 6回 = 計30分</strong>（範囲: 1〜60分 / 1〜24回）。離席ソフトロック時は昇格中の Change Role も即時通常権限へ自動復帰されます。なお、Change Role の有効期限（15〜120分・作業中でも自動復帰）とは独立した仕組みです。
+                            ※ 操作している間は自動延長されます。デフォルトは <strong>10分 × 3回 = 計30分</strong>（範囲: 1〜60分 / 1〜24回）。離席ソフトロック時は昇格中の Change Role も即時通常権限へ自動復帰されます。なお、Change Role の有効期限（15〜120分・作業中でも自動復帰）とは独立した仕組みです。
                         </p>
                     </div>
 

@@ -341,9 +341,9 @@ describe('Session Idle Lock & Change Role Separation (BE Contract Verification)'
         } catch (_) {}
     });
 
-    it('1. Passkey session shares unified 5m soft-lock (423 SESSION_LOCKED, /api/auth/me 200 sessionLocked:true, /api/tenant/passkey-policy 200, /api/auth/refresh 423 without rotation)', async () => {
-        const sixMinsAgo = new Date(Date.now() - 6 * 60 * 1000).toISOString();
-        const { passkeyId, familyId, rawRt } = await seedActivePasskeySession({ lastActiveIso: sixMinsAgo, statusText: 'Online' });
+    it('1. Passkey session shares unified 10m soft-lock (423 SESSION_LOCKED, /api/auth/me 200 sessionLocked:true, /api/tenant/passkey-policy 200, /api/auth/refresh 423 without rotation)', async () => {
+        const elevenMinsAgo = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+        const { passkeyId, familyId, rawRt } = await seedActivePasskeySession({ lastActiveIso: elevenMinsAgo, statusText: 'Online' });
         const accessCookie = makePasskeyAccessCookie(familyId, passkeyId);
         const refreshCookie = `ea_rt=${rawRt}`;
 
@@ -353,8 +353,8 @@ describe('Session Idle Lock & Change Role Separation (BE Contract Verification)'
         assert.equal(meRes.body.authenticated, true);
         assert.equal(meRes.body.sessionLocked, true);
         assert.equal(meRes.body.lockCount, 1);
-        assert.equal(meRes.body.maxLockCount, 6);
-        assert.equal(meRes.body.sessionIdleMinutes, 5);
+        assert.equal(meRes.body.maxLockCount, 3);
+        assert.equal(meRes.body.sessionIdleMinutes, 10);
         assert.equal(meRes.body.hasPasskeys, true);
 
         // 1b. Protected API returns 423 Locked (NOT 401) with SESSION_LOCKED payload
@@ -363,7 +363,7 @@ describe('Session Idle Lock & Change Role Separation (BE Contract Verification)'
         assert.equal(skillsRes.body.code, 'SESSION_LOCKED');
         assert.equal(skillsRes.body.sessionLocked, true);
         assert.equal(skillsRes.body.hasPasskeys, true);
-        assert.equal(skillsRes.body.sessionIdleMinutes, 5);
+        assert.equal(skillsRes.body.sessionIdleMinutes, 10);
 
         // 1c. GET /api/tenant/passkey-policy and self GET /api/auth/passkey/list are accessible while soft-locked (200),
         // while cross-user ?user_id query still enforces requireAuth (423 Locked)
@@ -408,13 +408,13 @@ describe('Session Idle Lock & Change Role Separation (BE Contract Verification)'
 
         const lockRes = await httpRequest(baseUrl, 'POST', '/api/auth/session-lock', {
             cookies: [accessCookie],
-            body: { lockCycle: 1, idleMinutes: 5 }
+            body: { lockCycle: 1, idleMinutes: 10 }
         });
         assert.equal(lockRes.status, 200, `Expected 200 on session-lock, got ${lockRes.status}: ${lockRes.text}`);
         assert.equal(lockRes.body.locked, true);
         assert.equal(lockRes.body.lockCount, 1);
-        assert.equal(lockRes.body.maxLockCount, 6);
-        assert.equal(lockRes.body.sessionIdleMinutes, 5);
+        assert.equal(lockRes.body.maxLockCount, 3);
+        assert.equal(lockRes.body.sessionIdleMinutes, 10);
         assert.equal(lockRes.body.hasPasskeys, true);
         assert.equal(lockRes.body.revokedRole, 'mcp-pdp-editor');
 
@@ -442,7 +442,7 @@ describe('Session Idle Lock & Change Role Separation (BE Contract Verification)'
 
     it('3. Hard timeout (30m+) revokes Passkey family, active roles, clears last_active_at & cookies, and returns 401 SESSION_EXPIRED (and Access Token TokenExpiredError preserves RT cookie)', async () => {
         // 3a. Verify 10m Access Token TokenExpiredError clears ONLY access token, NEVER ea_rt / __Host-ea_rt,
-        // and active session (<5m idle) rotates via /api/auth/refresh -> 200 (NOT 423) while keeping active Change Role intact
+        // and active session (<10m idle) rotates via /api/auth/refresh -> 200 (NOT 423) while keeping active Change Role intact
         const nowIso = new Date().toISOString();
         const { passkeyId: pk1, familyId: fam1, rawRt: rt1 } = await seedActivePasskeySession({ lastActiveIso: nowIso, statusText: 'Online' });
         const { assumedJwt: activeMcpAdminJwt } = await seedActiveRoleSession({
@@ -638,11 +638,11 @@ describe('Session Idle Lock & Change Role Separation (BE Contract Verification)'
         assert.equal(cfgGet.body.sessionIdleMinutes, 60, 'sessionIdleMinutes must clamp to max 60');
         assert.equal(cfgGet.body.sessionLockMaxCount, 24, 'sessionLockMaxCount must clamp to max 24');
 
-        // Reset defaults back to 5 / 6
+        // Reset defaults back to 10 / 3
         await httpRequest(baseUrl, 'POST', '/api/config', {
             cookies: [legacyCookie],
             headers: { 'X-Assumed-Role-Token': adminJwt },
-            body: { sessionIdleMinutes: 5, sessionLockMaxCount: 6 }
+            body: { sessionIdleMinutes: 10, sessionLockMaxCount: 3 }
         });
 
         // 5e. POST /api/auth/logout clears users.last_active_at = NULL and status_text = 'Offline'
