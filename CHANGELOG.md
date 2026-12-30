@@ -3,6 +3,15 @@
 本プロジェクトのすべての主要な変更履歴は本ファイルに記録されます。
 フォーマットは [Keep a Changelog](https://keepachangelog.com/ja/1.0.0/) に準拠し、バージョン番号は [セマンティック バージョニング](https://semver.org/lang/ja/) に従います。
 
+## [EA-Core v2.0.0-beta.9] - 2026-12-30
+
+### 📖 マニュアル・ドキュメント更新（無操作ソフトロック／自動ログアウトと Change Role 時限自動復帰の連動仕様）
+- **`README.md` / `docs/macosui_system_guide.md` 更新**:
+  - 通常セッションの離席保護（無操作ソフトロック／自動ログアウト：スライディング方式、既定 `5分 × 6回 = 計30分`、`sessionIdleMinutes` / `sessionLockMaxCount` パラメータ制御）と Change Role 時限自動復帰（固定上限方式：`15〜120分`）の責務分離および片方向連動ルールを明記。
+  - Change Role 期限満了時はログインセッションを維持したまま通常復帰すること、および離席ソフトロック発火時は ZTA 安全優先原則に基づき残り時間にかかわらず昇格中 Change Role（＋紐付き JIT リース）を即時通常復帰（`REVOKED` / `reason: session_soft_locked`）する仕様・運用設定のポイントをユーザーガイドへ追加。
+
+---
+
 ## [EA-Core v2.0.0-beta.8] - 2026-12-30
 
 ### 🐛 ソフトロック中の `/api/auth/token-exchange` 423 無限ループ（`Failed to fetch` / `ERR_INSUFFICIENT_RESOURCES`）を修正
