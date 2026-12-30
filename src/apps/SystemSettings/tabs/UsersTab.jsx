@@ -156,6 +156,7 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
     }, []);
 
     useEffect(() => {
+        if (user?.session_locked) return;
         if (hasAction && (hasAction('action:manage_users') || hasAction('action:invite_users'))) {
             fetchUsersList();
             fetchInvitations();
@@ -175,9 +176,10 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
                 })
                 .catch(() => {});
         }
-    }, [user?.assumed_role, user?.role_session_id]);
+    }, [user?.assumed_role, user?.role_session_id, user?.session_locked]);
 
     useEffect(() => {
+        if (user?.session_locked) return;
         if (!canManageIamRoles || usersList.length === 0) return;
         let cancelled = false;
         const targets = usersList.filter((u) => u.user_uuid);
@@ -197,9 +199,10 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
             setAssumeableRolesByUuid(Object.fromEntries(entries));
         });
         return () => { cancelled = true; };
-    }, [usersList, canManageIamRoles, user?.assumed_role, user?.role_session_id]);
+    }, [usersList, canManageIamRoles, user?.assumed_role, user?.role_session_id, user?.session_locked]);
 
     useEffect(() => {
+        if (user?.session_locked) return;
         if (selectedTargetUuid && canManageIamRoles) {
             fetchTargetAssumeableRoles(selectedTargetUuid);
             fetchTargetPasskeys(selectedTargetUuid);
@@ -209,7 +212,7 @@ const UsersTab = ({ user, rbacPolicies, hasAction }) => {
             setBoundaryToSet('');
             setTargetPasskeys([]);
         }
-    }, [selectedTargetUuid, canManageIamRoles, fetchTargetAssumeableRoles, fetchTargetPasskeys, usersList, user?.assumed_role, user?.role_session_id]);
+    }, [selectedTargetUuid, canManageIamRoles, fetchTargetAssumeableRoles, fetchTargetPasskeys, usersList, user?.assumed_role, user?.role_session_id, user?.session_locked]);
 
     const handleUpdatePermissionBoundary = (e) => {
         e.preventDefault();

@@ -79,10 +79,19 @@ const AuditConsole = ({ currentUser }) => {
     // Expanded row for diff viewer
     const [expandedEventId, setExpandedEventId] = useState(null);
 
-    const activeRole = summary?.role || currentUser?.assumed_role || null;
+    const activeRole = currentUser?.assumed_role ? (summary?.role || currentUser.assumed_role) : null;
     const roleMeta = activeRole ? ROLE_META[activeRole] : null;
 
     const loadAuditData = useCallback(async () => {
+        if (currentUser?.session_locked) return;
+        if (!currentUser?.assumed_role) {
+            setSummary(null);
+            setLogs([]);
+            setError(null);
+            setNeedsRoleElevation(true);
+            setLoading(false);
+            return;
+        }
         setLoading(true);
         setError(null);
         setNeedsRoleElevation(false);
@@ -105,6 +114,9 @@ const AuditConsole = ({ currentUser }) => {
                 privilegedFetch(`/api/audit/logs?${params.toString()}`)
             ]);
 
+            if (sumRes.status === 423 || logsRes.status === 423) {
+                return;
+            }
             if (sumRes.status === 403 || logsRes.status === 403) {
                 setSummary(null);
                 setLogs([]);
@@ -123,16 +135,25 @@ const AuditConsole = ({ currentUser }) => {
         } finally {
             setLoading(false);
         }
-    }, [period, domainFilter, decisionFilter, actionFilter]);
+    }, [period, domainFilter, decisionFilter, actionFilter, currentUser?.assumed_role, currentUser?.session_locked]);
 
     useEffect(() => {
+        if (currentUser?.session_locked) return undefined;
+        if (!currentUser?.assumed_role) {
+            setSummary(null);
+            setLogs([]);
+            setError(null);
+            setNeedsRoleElevation(true);
+            setLoading(false);
+            return undefined;
+        }
         if (activeView !== 'core_audit') return undefined;
         let cancelled = false;
         Promise.resolve().then(() => {
             if (!cancelled) loadAuditData();
         });
         return () => { cancelled = true; };
-    }, [activeView, loadAuditData, currentUser?.assumed_role, currentUser?.role_session_id]);
+    }, [activeView, loadAuditData, currentUser?.assumed_role, currentUser?.role_session_id, currentUser?.session_locked]);
 
     const handleVerifyChain = async () => {
         setVerifying(true);

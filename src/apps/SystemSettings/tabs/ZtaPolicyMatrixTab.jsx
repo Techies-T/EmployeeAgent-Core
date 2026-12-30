@@ -179,8 +179,9 @@ const ZtaPolicyMatrixTab = ({
     };
 
     useEffect(() => {
+        if (user?.session_locked) return;
         fetchPdpAll();
-    }, [user?.assumed_role, user?.role_session_id]);
+    }, [user?.assumed_role, user?.role_session_id, user?.session_locked]);
 
     const savePdpToServer = async (updatedPdp, bannerMsg = 'ロール権限ポリシーを保存しました') => {
         setSaving(true);

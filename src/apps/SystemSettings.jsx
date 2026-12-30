@@ -188,6 +188,7 @@ const SystemSettings = ({ user, onOpenApp }) => {
     };
 
     useEffect(() => {
+        if (user?.session_locked) return;
         
         // Fetch Chat Presets
         privilegedFetch('/api/chat/presets')
@@ -359,7 +360,7 @@ const SystemSettings = ({ user, onOpenApp }) => {
                 }
             })
             .catch(err => console.error("Failed to fetch config", err));
-    }, [user?.assumed_role, user?.role_session_id]);
+    }, [user?.assumed_role, user?.role_session_id, user?.session_locked]);
 
     const handleSaveRbacPolicies = async (updatedPolicies) => {
         const prevPolicies = rbacPolicies;

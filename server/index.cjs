@@ -1893,7 +1893,12 @@ app.get('/api/auth/me', (req, res) => {
                         { skipIdleRevoke: true }
                     );
                     if (!famCheck || !famCheck.active) {
-                        clearSessionCookie(req, res);
+                        // REVOKED（例: パスキーロック解除による旧ファミリー置換）時に Set-Cookie 削除を返すと、
+                        // 直前に発行済みの新ファミリー Cookie までブラウザから道連れ消去する競合を引き起こすため、
+                        // COMPROMISED（乗っ取り疑い）または存在しないファミリー時のみ Cookie をクリアする。
+                        if (!famCheck?.family || famCheck.family.status === 'COMPROMISED') {
+                            clearSessionCookie(req, res);
+                        }
                         return res.status(401).json({ error: 'Session family revoked or expired.', code: 'SESSION_REVOKED' });
                     }
                     familyMeta = famCheck.family || null;
@@ -2143,7 +2148,9 @@ function requireAuthAllowLocked(req, res, next) {
                     { skipIdleRevoke: true }
                 );
                 if (!famCheck || !famCheck.active) {
-                    clearSessionCookie(req, res);
+                    if (!famCheck?.family || famCheck.family.status === 'COMPROMISED') {
+                        clearSessionCookie(req, res);
+                    }
                     return res.status(401).json({ error: 'Session family revoked or expired.', code: 'SESSION_REVOKED' });
                 }
                 familyMeta = famCheck.family || null;
@@ -2665,7 +2672,9 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
                     { skipIdleRevoke: true }
                 );
                 if (!famCheck || !famCheck.active) {
-                    clearSessionCookie(req, res);
+                    if (!famCheck?.family || famCheck.family.status === 'COMPROMISED') {
+                        clearSessionCookie(req, res);
+                    }
                     return res.status(401).json({ error: 'Session family revoked or expired.', code: 'SESSION_REVOKED' });
                 }
                 familyMeta = famCheck.family || null;
@@ -2910,7 +2919,9 @@ function requireAgentOrUserAuth(req, res, next) {
                     { skipIdleRevoke: true }
                 );
                 if (!famCheck || !famCheck.active) {
-                    clearSessionCookie(req, res);
+                    if (!famCheck?.family || famCheck.family.status === 'COMPROMISED') {
+                        clearSessionCookie(req, res);
+                    }
                     return res.status(401).json({ error: 'Session family revoked or expired.', code: 'SESSION_REVOKED' });
                 }
                 familyMeta = famCheck.family || null;
@@ -3129,7 +3140,9 @@ function requireAuth(req, res, next) {
                         { skipIdleRevoke: true }
                     );
                     if (!familyCheck || !familyCheck.active) {
-                        clearSessionCookie(req, res);
+                        if (!familyCheck?.family || familyCheck.family.status === 'COMPROMISED') {
+                            clearSessionCookie(req, res);
+                        }
                         return res.status(401).json({ error: 'Session family revoked or compromised.', code: 'SESSION_REVOKED' });
                     }
                     familyMeta = familyCheck.family || null;

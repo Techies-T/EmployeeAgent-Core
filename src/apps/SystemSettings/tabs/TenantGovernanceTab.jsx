@@ -82,12 +82,13 @@ const TenantGovernanceTab = ({ user }) => {
     }, []);
 
     useEffect(() => {
+        if (user?.session_locked) return undefined;
         let cancelled = false;
         Promise.resolve().then(() => {
             if (!cancelled) loadGovernanceData();
         });
         return () => { cancelled = true; };
-    }, [loadGovernanceData, user?.assumed_role, user?.role_session_id]);
+    }, [loadGovernanceData, user?.assumed_role, user?.role_session_id, user?.session_locked]);
 
     const requestWithReauth = (context, executeFn) => {
         setErrorMsg(null);

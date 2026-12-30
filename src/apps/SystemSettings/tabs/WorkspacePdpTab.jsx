@@ -75,12 +75,13 @@ const WorkspacePdpTab = ({ user }) => {
     }, [domain, workspaceId]);
 
     useEffect(() => {
+        if (user?.session_locked) return undefined;
         let cancelled = false;
         Promise.resolve().then(() => {
             if (!cancelled) loadPolicies();
         });
         return () => { cancelled = true; };
-    }, [loadPolicies, user?.assumed_role, user?.role_session_id]);
+    }, [loadPolicies, user?.assumed_role, user?.role_session_id, user?.session_locked]);
 
     const handleSelectPolicy = async (policy) => {
         setSelectedPolicy(policy);

@@ -189,6 +189,16 @@ router.post('/harness/reset', async (req, res) => {
     }
 });
 
+function inferMcpConnectionMode({ connection_mode, endpoint_url, token_url, client_id }) {
+    if (connection_mode) return connection_mode;
+    if (token_url && client_id) return 'zta_gateway';
+    const ep = String(endpoint_url || '').toLowerCase();
+    if (ep.includes('/api/mcp/knowledge') || ep.includes('/api/mcp/gemma') || ep.includes('/api/mcp/datamart')) {
+        return 'builtin_local';
+    }
+    return token_url ? 'zta_gateway' : 'direct_public';
+}
+
 // POST to test an existing MCP server connection (by ID)
 router.post('/:id/test', async (req, res) => {
     const { id } = req.params;
@@ -220,7 +230,7 @@ router.post('/:id/test', async (req, res) => {
             token_url: row.token_url,
             client_id: row.client_id,
             client_secret: clientSecret,
-            connection_mode: row.connection_mode || (row.token_url ? 'zta_gateway' : 'direct_public')
+            connection_mode: inferMcpConnectionMode(row)
         }, req.user, req);
         
         if (result.success) {
@@ -239,7 +249,7 @@ router.post('/test', async (req, res) => {
         return res.status(400).json({ error: 'Endpoint URL is required' });
     }
 
-    const mode = connection_mode || ((token_url && client_id) ? 'zta_gateway' : 'direct_public');
+    const mode = inferMcpConnectionMode({ connection_mode, endpoint_url, token_url, client_id });
 
     const validationError = validateZtaUrls(endpoint_url, token_url, mode);
     if (validationError) {

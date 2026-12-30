@@ -70,6 +70,7 @@ export async function privilegedFetch(input, init = {}) {
         headers
     };
 
+    const reqStartedAt = Date.now();
     const response = await nativeFetch(input, nextInit);
 
     // 防御的クリア: ソフトロック (423) またはサーバーからの特権期限切れ/失効ヘッダーを受信したら
@@ -80,7 +81,7 @@ export async function privilegedFetch(input, init = {}) {
     }
 
     if (responseInterceptor) {
-        return responseInterceptor(input, nextInit, response, nativeFetch);
+        return responseInterceptor(input, nextInit, response, nativeFetch, reqStartedAt);
     }
     return response;
 }

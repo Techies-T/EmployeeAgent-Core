@@ -147,11 +147,35 @@ async function refreshConnections() {
     });
 }
 
+function isAllowedBuiltinLocalHost(parsedUrl) {
+    if (!parsedUrl || !['http:', 'https:'].includes(parsedUrl.protocol)) return false;
+    const hostLower = String(parsedUrl.hostname || '').toLowerCase();
+    if (hostLower === 'localhost' || hostLower === '127.0.0.1' || hostLower === '::1' || hostLower === '[::1]') {
+        return true;
+    }
+    const configuredDomain = String(process.env.DOMAIN_NAME || '').trim().toLowerCase();
+    if (configuredDomain) {
+        const configuredHostOnly = configuredDomain.replace(/:\d+$/, '');
+        if (parsedUrl.host.toLowerCase() === configuredDomain || hostLower === configuredHostOnly) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function resolveBuiltinMcpAudience(endpointUrl) {
-    const raw = String(endpointUrl || '');
-    if (raw.includes('/api/mcp/knowledge')) return 'mcp:knowledge';
-    if (raw.includes('/api/mcp/gemma')) return 'mcp:gemma';
-    if (raw.includes('/api/mcp/datamart')) return 'mcp:datamart';
+    const raw = String(endpointUrl || '').trim();
+    if (!raw) return null;
+    try {
+        const parsed = new URL(raw);
+        if (!isAllowedBuiltinLocalHost(parsed)) return null;
+        const p = parsed.pathname.toLowerCase();
+        if (p.startsWith('/api/mcp/knowledge')) return 'mcp:knowledge';
+        if (p.startsWith('/api/mcp/gemma')) return 'mcp:gemma';
+        if (p.startsWith('/api/mcp/datamart')) return 'mcp:datamart';
+    } catch (_) {
+        return null;
+    }
     return null;
 }
 
@@ -843,7 +867,13 @@ async function testMcpConnection(config, user = null, req = null) {
         return { success: false, error: "Endpoint URL is required." };
     }
 
-    const mode = connection_mode || ((token_url && client_id) ? 'zta_gateway' : 'direct_public');
+    const mode = connection_mode || (
+        (token_url && client_id)
+            ? 'zta_gateway'
+            : resolveBuiltinMcpAudience(endpoint_url)
+                ? 'builtin_local'
+                : 'direct_public'
+    );
 
     const tempState = {
         name: 'TestConnection',
@@ -860,23 +890,46 @@ async function testMcpConnection(config, user = null, req = null) {
 
     try {
         let token = null;
-        if (mode === 'zta_gateway' && token_url && client_id && client_secret) {
+        if (mode === 'builtin_local') {
+            token = await getOAuthToken(tempState, user, req, false);
+            if (!token) {
+                return {
+                    success: false,
+                    error: 'Built-in Local MCP 認証トークンを発行できません（許可されたローカル／自ドメインの Built-in MCP エンドポイントのみ対応）。'
+                };
+            }
+        } else if (mode === 'zta_gateway' && token_url && client_id && client_secret) {
             token = await getOAuthToken(tempState, user, req, false);
         }
 
         const sseUrl = new URL(endpoint_url);
         let requestInit = {};
+        let eventSourceInit = undefined;
 
         if (token) {
-            sseUrl.searchParams.set('access_token', token);
-            requestInit = {
-                headers: {
-                    'Authorization': `Bearer ${token}`
-                }
+            // builtin_local (ZTA準拠) はクエリ文字列 access_token を禁止し、Authorization: Bearer ヘッダのみで認証する
+            if (mode !== 'builtin_local') {
+                sseUrl.searchParams.set('access_token', token);
+            }
+            const authHeaders = {
+                'Authorization': `Bearer ${token}`
+            };
+            requestInit = { headers: authHeaders };
+            eventSourceInit = {
+                fetch: (url, init) => fetch(url, {
+                    ...init,
+                    headers: {
+                        ...(init && init.headers ? init.headers : {}),
+                        ...authHeaders
+                    }
+                })
             };
         }
 
-        mcpTransport = new SSEClientTransport(sseUrl, { requestInit });
+        mcpTransport = new SSEClientTransport(
+            sseUrl,
+            eventSourceInit ? { requestInit, eventSourceInit } : { requestInit }
+        );
         mcpClientInstance = new Client({ name: "macos-ui-test", version: "1.0.0" }, { capabilities: {} });
 
         await mcpClientInstance.connect(mcpTransport);

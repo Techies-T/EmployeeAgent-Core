@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { privilegedFetch } from '../../../utils/privilegedFetch';
 
+const ZTA_GATEWAY_AUDIT_ROLES = ['audit-admin', 'pdp-admin', 'mcp-admin', 'mcp-pdp-editor'];
+
 const ZtaGatewayAuditSubTab = ({ user }) => {
     const [logs, setLogs] = useState([]);
     const [summary, setSummary] = useState(null);
@@ -8,6 +10,7 @@ const ZtaGatewayAuditSubTab = ({ user }) => {
     const [connected, setConnected] = useState(false);
     const [gatewayUrl, setGatewayUrl] = useState('');
     const [error, setError] = useState(null);
+    const [needsRoleElevation, setNeedsRoleElevation] = useState(false);
 
     // Filters
     const [searchTerm, setSearchTerm] = useState('');
@@ -19,15 +22,41 @@ const ZtaGatewayAuditSubTab = ({ user }) => {
     const [selectedLog, setSelectedLog] = useState(null);
     const [copied, setCopied] = useState(false);
 
+    const hasGatewayAuditRole = ZTA_GATEWAY_AUDIT_ROLES.includes(user?.assumed_role);
+
     const fetchData = async () => {
+        if (user?.session_locked) return;
+        if (!ZTA_GATEWAY_AUDIT_ROLES.includes(user?.assumed_role)) {
+            setConnected(false);
+            setLogs([]);
+            setSummary(null);
+            setError(null);
+            setNeedsRoleElevation(true);
+            setLoading(false);
+            return;
+        }
         setLoading(true);
         setError(null);
+        setNeedsRoleElevation(false);
         try {
             // Fetch logs & summary concurrently
             const [logsRes, summaryRes] = await Promise.all([
                 privilegedFetch('/api/zta/audit/logs?limit=200'),
                 privilegedFetch('/api/zta/audit/summary')
             ]);
+
+            if (logsRes.status === 423 || summaryRes.status === 423) {
+                return;
+            }
+
+            if (logsRes.status === 403 || summaryRes.status === 403) {
+                setConnected(false);
+                setLogs([]);
+                setSummary(null);
+                setError(null);
+                setNeedsRoleElevation(true);
+                return;
+            }
 
             if (logsRes.ok) {
                 const logsData = await logsRes.json();
@@ -54,8 +83,18 @@ const ZtaGatewayAuditSubTab = ({ user }) => {
     };
 
     useEffect(() => {
+        if (user?.session_locked) return;
+        if (!hasGatewayAuditRole) {
+            setConnected(false);
+            setLogs([]);
+            setSummary(null);
+            setError(null);
+            setNeedsRoleElevation(true);
+            setLoading(false);
+            return;
+        }
         fetchData();
-    }, [user?.assumed_role, user?.role_session_id]);
+    }, [user?.assumed_role, user?.role_session_id, user?.session_locked, hasGatewayAuditRole]);
 
     // Filter logic
     const filteredLogs = logs.filter(log => {
@@ -111,11 +150,17 @@ const ZtaGatewayAuditSubTab = ({ user }) => {
                         <div className="flex items-center gap-2">
                             <h3 className="font-bold text-base">ZTA-MCP-Gateway トランザクション監査ログ</h3>
                             <span className={`px-2 py-0.5 rounded text-xs font-semibold ${
-                                connected 
-                                    ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' 
-                                    : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                                needsRoleElevation
+                                    ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-400/30'
+                                    : connected
+                                        ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                                        : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
                             }`}>
-                                {connected ? '🟢 Gateway 接続中' : '🟠 Gateway 未接続 / オフライン'}
+                                {needsRoleElevation
+                                    ? '🔒 権限昇格待ち'
+                                    : connected
+                                        ? '🟢 Gateway 接続中'
+                                        : '🟠 Gateway 未接続 / オフライン'}
                             </span>
                         </div>
                         <p className="text-xs text-slate-400 mt-0.5">
@@ -133,8 +178,24 @@ const ZtaGatewayAuditSubTab = ({ user }) => {
                 </button>
             </div>
 
+            {/* Role Elevation Banner */}
+            {needsRoleElevation && (
+                <div className="p-4 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 text-sm flex items-center justify-between gap-4">
+                    <div>
+                        <div className="font-bold flex items-center gap-1.5">
+                            <span>🔒</span>
+                            <span>ZTA-MCP-Gateway 監査ログの閲覧には Change Role が必要です（Zero Standing Privileges）</span>
+                        </div>
+                        <div className="text-xs text-indigo-800 mt-1 leading-relaxed">
+                            画面上部メニューバーの <strong>「🔒 最小権限 (Read-Only)」</strong> から
+                            <strong>MCP Admin</strong>・<strong>PDP Admin</strong> または <strong>Audit Admin</strong> へ切り替えてください。切り替え後、自動的に再読込されます。
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {/* KPI Cards */}
-            {error && (
+            {error && !needsRoleElevation && (
                 <div className="p-3 rounded-lg bg-rose-950/60 border border-rose-500/40 text-rose-200 text-xs font-semibold">
                     🚫 {error}
                 </div>
@@ -253,10 +314,12 @@ const ZtaGatewayAuditSubTab = ({ user }) => {
                         ログを読み込み中...
                     </div>
                 ) : filteredLogs.length === 0 ? (
-                    <div className="p-8 text-center text-slate-500">
-                        {connected 
-                            ? '該当するトランザクションログはありません。' 
-                            : 'ZTA-MCP-Gateway に接続できません。Gateway が起動しているか確認してください。'}
+                    <div className="p-8 text-center text-slate-400">
+                        {needsRoleElevation
+                            ? '特権ロール（MCP Admin / PDP Admin / Audit Admin）へ切り替えると ZTA-MCP-Gateway 監査ログが表示されます。'
+                            : connected
+                                ? '該当するトランザクションログはありません。'
+                                : 'ZTA-MCP-Gateway に接続できません。Gateway が起動しているか確認してください。'}
                     </div>
                 ) : (
                     <div className="overflow-x-auto">

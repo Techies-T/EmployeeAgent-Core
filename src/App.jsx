@@ -79,6 +79,7 @@ const App = () => {
     const idleMinutesRef = useRef(DEFAULT_IDLE_MINUTES);
     const maxLockCountRef = useRef(DEFAULT_MAX_LOCK_COUNT);
     const refreshInFlightRef = useRef(null);
+    const lastUnlockedAtRef = useRef(0);
     const lastRoleRevertToastRef = useRef({ role: null, at: 0 });
 
     useEffect(() => {
@@ -372,6 +373,7 @@ const App = () => {
             userRef.current = {
                 ...userRef.current,
                 status_text: 'Offline',
+                session_locked: true,
                 assumed_role: null,
                 role_session_id: null,
                 jit_lease_id: null,
@@ -386,6 +388,7 @@ const App = () => {
             return {
                 ...prev,
                 status_text: 'Offline',
+                session_locked: true,
                 assumed_role: null,
                 role_session_id: null,
                 jit_lease_id: null,
@@ -607,13 +610,36 @@ const App = () => {
     useEffect(() => {
         const rawFetch = nativeFetch || window.fetch.bind(window);
 
-        const handleApiAuthStatus = async (reqUrl, input, init, initialRes, execFetch) => {
+        const handleApiAuthStatus = async (reqUrl, input, init, initialRes, execFetch, reqStartedAt = 0) => {
             let response = initialRes;
             try {
                 if (reqUrl === '/api/auth/revoke-role' && response.ok) {
                     clearAssumedRoleToken();
                     handleRoleChanged(null);
                     return response;
+                }
+
+                const isExcluded =
+                    reqUrl.startsWith('/api/auth/logout') ||
+                    reqUrl.startsWith('/api/auth/refresh') ||
+                    reqUrl.startsWith('/api/auth/google') ||
+                    reqUrl.startsWith('/api/auth/unlock-google') ||
+                    reqUrl.startsWith('/api/auth/session-lock') ||
+                    reqUrl.startsWith('/api/auth/active-role') ||
+                    reqUrl.startsWith('/api/auth/passkey/') ||
+                    reqUrl.startsWith('/api/tenant/passkey-policy');
+
+                // パスキーロック解除直前に発射された旧セッションの遅延 401/423 応答による
+                // 再ロック・誤強制ログアウトを防止し、新 Cookie で 1 回だけ安全に再試行する
+                if (
+                    !isExcluded &&
+                    userRef.current &&
+                    !isSessionLockedRef.current &&
+                    (response.status === 401 || response.status === 423) &&
+                    reqStartedAt > 0 &&
+                    reqStartedAt < lastUnlockedAtRef.current
+                ) {
+                    response = await execFetch(input, init);
                 }
 
                 // 通常 API レスポンス上の X-Assumed-Role-Status ヘッダーを検知して Change Role 自動復帰を即時反映
@@ -628,16 +654,6 @@ const App = () => {
                         handleAssumedRoleAutoRevert(null, headerStatus);
                     }
                 }
-
-                const isExcluded =
-                    reqUrl.startsWith('/api/auth/logout') ||
-                    reqUrl.startsWith('/api/auth/refresh') ||
-                    reqUrl.startsWith('/api/auth/google') ||
-                    reqUrl.startsWith('/api/auth/unlock-google') ||
-                    reqUrl.startsWith('/api/auth/session-lock') ||
-                    reqUrl.startsWith('/api/auth/active-role') ||
-                    reqUrl.startsWith('/api/auth/passkey/') ||
-                    reqUrl.startsWith('/api/tenant/passkey-policy');
 
                 if (!isExcluded && userRef.current) {
                     // 1. 423 Locked（最優先・サイレントリフレッシュ禁止）
@@ -735,16 +751,17 @@ const App = () => {
             return response;
         };
 
-        const unregisterPrivileged = registerPrivilegedResponseHandler((input, init, response, pinnedFetch) =>
-            handleApiAuthStatus(input, input, init, response, pinnedFetch)
+        const unregisterPrivileged = registerPrivilegedResponseHandler((input, init, response, pinnedFetch, reqStartedAt) =>
+            handleApiAuthStatus(input, input, init, response, pinnedFetch, reqStartedAt)
         );
 
         window.fetch = async (...args) => {
             const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
             const isApiCall = reqUrl.startsWith('/api/') && !reqUrl.startsWith('//');
+            const reqStartedAt = Date.now();
             const response = await rawFetch(args[0], args[1]);
             if (!isApiCall) return response;
-            return handleApiAuthStatus(reqUrl, args[0], args[1], response, rawFetch);
+            return handleApiAuthStatus(reqUrl, args[0], args[1], response, rawFetch, reqStartedAt);
         };
 
         return () => {
@@ -792,7 +809,17 @@ const App = () => {
         try {
             const rawFetch = nativeFetch || window.fetch;
             const endpoint = (isUserActive && !isSessionLockedRef.current) ? '/api/auth/me?active=1' : '/api/auth/me';
+            const reqStartedAt = Date.now();
             let response = await rawFetch(endpoint, { credentials: 'include' });
+
+            // ロック解除直前に発射された /api/auth/me の遅延 401/423 は新 Cookie で 1 回再試行する
+            if (
+                !isSessionLockedRef.current &&
+                (response.status === 401 || response.status === 423) &&
+                reqStartedAt < lastUnlockedAtRef.current
+            ) {
+                response = await rawFetch(endpoint, { credentials: 'include' });
+            }
 
             if (response.status === 423) {
                 const lockData = await response.clone().json().catch(() => ({}));
@@ -858,12 +885,14 @@ const App = () => {
                     if (!prev) {
                         const baseUser = {
                             ...data.user,
+                            session_locked: isLockedFromServer,
                             ...(typeof serverHasPasskeys === 'boolean' ? { hasPasskeys: serverHasPasskeys } : {})
                         };
                         return isLockedFromServer
                             ? {
                                 ...baseUser,
                                 status_text: 'Offline',
+                                session_locked: true,
                                 assumed_role: null,
                                 role_session_id: null,
                                 jit_lease_id: null,
@@ -875,6 +904,7 @@ const App = () => {
                     const merged = {
                         ...prev,
                         ...data.user,
+                        session_locked: isLockedFromServer,
                         ...(typeof serverHasPasskeys === 'boolean' ? { hasPasskeys: serverHasPasskeys } : {}),
                         assumed_role: isLockedFromServer
                             ? null
@@ -900,6 +930,7 @@ const App = () => {
                         prev.role === merged.role &&
                         prev.assumed_role === merged.assumed_role &&
                         prev.status_text === merged.status_text &&
+                        prev.session_locked === merged.session_locked &&
                         prev.hasPasskeys === merged.hasPasskeys &&
                         prev.current_room === merged.current_room &&
                         prev.avatar_url === merged.avatar_url &&
@@ -1103,13 +1134,25 @@ const App = () => {
                 return;
             }
             if (msg.type === 'unlocked') {
-                lastActivityRef.current = Number(msg.timestamp) || Date.now();
+                const unlockedAt = Number(msg.timestamp) || Date.now();
+                lastUnlockedAtRef.current = Math.max(lastUnlockedAtRef.current, Date.now());
+                lastActivityRef.current = unlockedAt;
                 hasRecentActivityRef.current = true;
                 isSessionLockedRef.current = false;
                 setIsSessionLocked(false);
                 setLockCycleCount(0);
                 setRevokedRoleOnLock(null);
                 lastNotifiedCycleRef.current = 0;
+                setUser((prev) => {
+                    if (!prev) return prev;
+                    const next = {
+                        ...prev,
+                        session_locked: false,
+                        status_text: String(prev.status_text || '').toLowerCase() === 'offline' ? 'Online' : prev.status_text
+                    };
+                    userRef.current = next;
+                    return next;
+                });
                 void checkSession(true, false).then((loggedIn) => {
                     if (loggedIn) {
                         void syncActiveRole();
@@ -1190,15 +1233,18 @@ const App = () => {
     const handleLogin = async (userData) => {
         setAuthNotice('');
         clearAssumedRoleToken();
-        lastActivityRef.current = Date.now();
+        const now = Date.now();
+        lastUnlockedAtRef.current = now;
+        lastActivityRef.current = now;
         isSessionLockedRef.current = false;
         setIsSessionLocked(false);
         setLockCycleCount(0);
         setRevokedRoleOnLock(null);
         setRoleRevertToast(null);
         lastNotifiedCycleRef.current = 0;
-        setUser(userData);
-        userRef.current = userData;
+        const normalizedUser = userData ? { ...userData, session_locked: false } : userData;
+        setUser(normalizedUser);
+        userRef.current = normalizedUser;
         await Promise.all([fetchConfig(1), syncActiveRole()]);
     };
 
@@ -1240,6 +1286,7 @@ const App = () => {
         }
 
         const now = Date.now();
+        lastUnlockedAtRef.current = now;
         lastActivityRef.current = now;
         hasRecentActivityRef.current = true;
         isSessionLockedRef.current = false;
@@ -1254,6 +1301,7 @@ const App = () => {
                     ? {
                         ...prev,
                         ...unlockedUser,
+                        session_locked: false,
                         status_text: unlockedUser.status_text ||
                             (String(prev.status_text || '').toLowerCase() === 'offline' ? 'Online' : prev.status_text),
                         assumed_role: null,
@@ -1262,7 +1310,7 @@ const App = () => {
                         domain_scope: null,
                         role_expires_at: null
                     }
-                    : unlockedUser;
+                    : { ...unlockedUser, session_locked: false };
                 userRef.current = next;
                 return next;
             });

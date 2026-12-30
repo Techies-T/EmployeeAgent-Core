@@ -3,6 +3,23 @@
 本プロジェクトのすべての主要な変更履歴は本ファイルに記録されます。
 フォーマットは [Keep a Changelog](https://keepachangelog.com/ja/1.0.0/) に準拠し、バージョン番号は [セマンティック バージョニング](https://semver.org/lang/ja/) に従います。
 
+## [EA-Core v2.0.0-beta.7] - 2026-12-30
+
+### 🔑 パスキーロック解除レース修正・背景管理画面 423 抑制 ＆ Built-in Local MCP 接続テスト 401 バグ修正
+- **パスキーロック解除直後の誤ログアウト（Cookie 道連れ消去レース）を修正 (`server/index.cjs`, `src/App.jsx`, `src/utils/privilegedFetch.js`)**:
+  - `verifySessionFamilyActive`（`/api/auth/me`・`requireAuth`・`requireAuthAllowLocked`・`requireAgentOrUserAuth`・`/api/auth/token-exchange`）で旧ファミリーが `REVOKED`（パスキー解除による置換等）の場合は `401 SESSION_REVOKED` のみ返し、直前に発行された新ファミリー Cookie を消去しないよう修正（`COMPROMISED`＝乗っ取り検知時や不明ファミリー時は従来どおり Cookie 全消去を維持）。
+  - フロントエンドに `lastUnlockedAtRef` を導入し、ロック解除完了より前に送信された遅延 `401/423` 応答による再ロック・誤強制ログアウトを防ぎ、新 Cookie で 1 回だけ安全に再試行するよう改善。
+- **ソフトロック中の背景管理タブ 423 誤発火 ＆ 監査コンソール表示不整合を修正 (`src/App.jsx`, `src/apps/AuditConsole/AuditConsole.jsx`, `src/apps/SystemSettings/tabs/ZtaGatewayAuditSubTab.jsx`, `src/apps/SystemSettings.jsx`, 他管理タブ 5 ファイル)**:
+  - `user.session_locked` 状態を全管理画面へ伝播し、ソフトロック発火時に `user.assumed_role` がクリアされた瞬間の背景 API 再取得（`423 Session is locked due to inactivity` の画面焼き付き）を完全停止。
+  - Change Role 解除時に `AuditConsole` 上の古い `MCP Admin` バッジを即消去し、`ZtaGatewayAuditSubTab` でも未昇格（403）を「Gateway 未接続 / オフライン」ではなく「🔒 権限昇格待ち（Change Role が必要です）」として正しく表示するよう改善。
+- **Built-in Local MCP（Knowledge Base / Gemma 4 / Datamart）接続テスト 401 バグ修正 (`server/mcpClient.cjs`, `server/routes/mcpServers.cjs`)**:
+  - `testMcpConnection()` が `connection_mode === 'builtin_local'` で内部用 `agent_token` を自動発行し、クエリ文字列 `access_token` を使わず `eventSourceInit` + `requestInit` の `Authorization: Bearer` ヘッダで SSE ハンドシェイクするよう修正（`ensureConnection()` と完全整合）。
+  - `isAllowedBuiltinLocalHost()` により内部トークン発行対象を `localhost` / `127.0.0.1` / `::1` または設定済み自ドメイン（`DOMAIN_NAME`）に厳格限定し、外部ホストへの内部トークン漏洩を防止。
+- **回帰テスト追加 (`server/tests/session_idle_change_role_separation.test.cjs`)**:
+  - テスト #7（`REVOKED` 旧ファミリー時の新 Cookie 非消去 vs `COMPROMISED` 時の確実消去）およびテスト #8（`mcp-admin` による Knowledge / Gemma 4 接続テスト `200` 成功 ＆ 外部ホスト `builtin_local` 拒否）を追加し、`npm run test:security` 全 28 件 PASS・`npm run build` 成功を確認。
+
+---
+
 ## [EA-Core v2.0.0-beta.6] - 2026-12-30
 
 ### 🔀 自動ログアウト（離席ソフトロック）と Change Role 時限自動復帰の完全分離

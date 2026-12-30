@@ -283,11 +283,12 @@ const McpConnectionsTab = ({
     };
 
     useEffect(() => {
+        if (user?.session_locked) return;
         fetchServers();
         fetchHarnessYaml();
         fetchMcpPdpPolicies();
         fetchAuroraRdsConfig();
-    }, [user?.assumed_role, user?.role_session_id]);
+    }, [user?.assumed_role, user?.role_session_id, user?.session_locked]);
 
     const handleSaveHarnessYaml = async () => {
         setIsSavingHarness(true);

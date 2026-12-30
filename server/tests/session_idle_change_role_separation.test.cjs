@@ -690,4 +690,93 @@ describe('Session Idle Lock & Change Role Separation (BE Contract Verification)'
         assert.equal(map.has('fresh-session-id-test'), true, 'Fresh entry must remain');
         map.delete('fresh-session-id-test');
     });
+
+    it('7. Stale REVOKED passkey family (superseded by unlock) returns 401 SESSION_REVOKED WITHOUT wiping new session cookies, while COMPROMISED family clears cookies', async () => {
+        const nowIso = new Date().toISOString();
+
+        // Seed a REVOKED family (as happens when a Passkey unlock supersedes an old family)
+        const revokedSession = await seedActivePasskeySession({ lastActiveIso: nowIso, statusText: 'Online' });
+        await rawDb.run(
+            `UPDATE auth_session_families SET status = 'REVOKED', revoked_at = ? WHERE family_id = ?`,
+            [nowIso, revokedSession.familyId]
+        );
+        const revokedCookie = makePasskeyAccessCookie(revokedSession.familyId, revokedSession.passkeyId);
+
+        const meRevoked = await httpRequest(baseUrl, 'GET', '/api/auth/me', { cookies: [revokedCookie] });
+        assert.equal(meRevoked.status, 401);
+        assert.equal(meRevoked.body.code, 'SESSION_REVOKED');
+        const revokedSetCookie = String(meRevoked.headers['set-cookie'] || '');
+        assert.ok(!revokedSetCookie.includes('ea_rt=;'), `REVOKED family must NOT wipe ea_rt cookie (got: ${revokedSetCookie})`);
+
+        const apiRevoked = await httpRequest(baseUrl, 'GET', '/api/skills', { cookies: [revokedCookie] });
+        assert.equal(apiRevoked.status, 401);
+        assert.equal(apiRevoked.body.code, 'SESSION_REVOKED');
+        const apiRevokedSetCookie = String(apiRevoked.headers['set-cookie'] || '');
+        assert.ok(!apiRevokedSetCookie.includes('ea_rt=;'), `requireAuth on REVOKED family must NOT wipe ea_rt cookie (got: ${apiRevokedSetCookie})`);
+
+        // Seed a COMPROMISED family (hijack / reuse detected) -> MUST still clear session cookies
+        const compSession = await seedActivePasskeySession({ lastActiveIso: nowIso, statusText: 'Online' });
+        await rawDb.run(
+            `UPDATE auth_session_families SET status = 'COMPROMISED', revoked_at = ? WHERE family_id = ?`,
+            [nowIso, compSession.familyId]
+        );
+        const compCookie = makePasskeyAccessCookie(compSession.familyId, compSession.passkeyId);
+
+        const meComp = await httpRequest(baseUrl, 'GET', '/api/auth/me', { cookies: [compCookie] });
+        assert.equal(meComp.status, 401);
+        assert.equal(meComp.body.code, 'SESSION_REVOKED');
+        const compSetCookie = String(meComp.headers['set-cookie'] || '');
+        assert.ok(compSetCookie.includes('ea_rt=;') || compSetCookie.includes('__Host-ea_rt=;'), `COMPROMISED family MUST clear refresh cookie (got: ${compSetCookie})`);
+    });
+
+    it('8. Built-in Local MCP (Knowledge / Gemma 4) connection test succeeds via Authorization: Bearer (no 401) and blocks external host token issuance', async () => {
+        const nowIso = new Date().toISOString();
+        await rawDb.run(`UPDATE users SET last_active_at = ?, status_text = 'Online' WHERE id = ?`, [nowIso, userIdNum]);
+        const legacyCookie = makeLegacyCookie();
+        const { assumedJwt: mcpAdminJwt } = await seedActiveRoleSession({
+            assumedRole: 'mcp-admin',
+            workspaceId: '00000000-0000-4000-8000-000000000010',
+            expiresOffsetMs: 15 * 60 * 1000
+        });
+
+        // 8a. Knowledge Base MCP (Built-in) connection test succeeds
+        const kbTestRes = await httpRequest(baseUrl, 'POST', '/api/mcp/servers/test', {
+            cookies: [legacyCookie],
+            headers: { 'X-Assumed-Role-Token': mcpAdminJwt },
+            body: {
+                endpoint_url: `${baseUrl}/api/mcp/knowledge/sse`,
+                connection_mode: 'builtin_local'
+            }
+        });
+        assert.equal(kbTestRes.status, 200, `Knowledge MCP test failed: ${kbTestRes.status} ${kbTestRes.text}`);
+        assert.equal(kbTestRes.body.success, true);
+        assert.equal(kbTestRes.body.connectionMode, 'builtin_local');
+        assert.ok(kbTestRes.body.toolCount >= 5, `Expected >=5 knowledge tools, got ${kbTestRes.body.toolCount}`);
+
+        // 8b. Gemma 4 Local MCP (Built-in) connection test succeeds
+        const gemmaTestRes = await httpRequest(baseUrl, 'POST', '/api/mcp/servers/test', {
+            cookies: [legacyCookie],
+            headers: { 'X-Assumed-Role-Token': mcpAdminJwt },
+            body: {
+                endpoint_url: `${baseUrl}/api/mcp/gemma/sse`,
+                connection_mode: 'builtin_local'
+            }
+        });
+        assert.equal(gemmaTestRes.status, 200, `Gemma MCP test failed: ${gemmaTestRes.status} ${gemmaTestRes.text}`);
+        assert.equal(gemmaTestRes.body.success, true);
+        assert.equal(gemmaTestRes.body.connectionMode, 'builtin_local');
+        assert.ok(gemmaTestRes.body.toolCount >= 3, `Expected >=3 gemma tools, got ${gemmaTestRes.body.toolCount}`);
+
+        // 8c. External attacker URL with connection_mode='builtin_local' MUST be rejected without issuing internal token
+        const evilRes = await httpRequest(baseUrl, 'POST', '/api/mcp/servers/test', {
+            cookies: [legacyCookie],
+            headers: { 'X-Assumed-Role-Token': mcpAdminJwt },
+            body: {
+                endpoint_url: 'https://attacker.example.com/api/mcp/knowledge/sse',
+                connection_mode: 'builtin_local'
+            }
+        });
+        assert.equal(evilRes.status, 400, `External builtin_local host must be rejected with 400, got ${evilRes.status}: ${evilRes.text}`);
+        assert.equal(evilRes.body.success, false);
+    });
 });
