@@ -14,6 +14,8 @@ const crypto = require('crypto');
 
 const passkeyServiceMod = require('../services/passkeyService.cjs');
 const sessionServiceMod = require('../services/sessionService.cjs');
+const sessionIdleServiceMod = require('../services/sessionIdleService.cjs');
+const changeRoleServiceMod = require('../services/changeRoleService.cjs');
 
 const WORKSPACE_INDEPENDENT_INTENTS = new Set([
     'passkey_register',
@@ -101,9 +103,20 @@ function resolveActor(req) {
     };
 }
 
-function handleRouteError(res, err) {
+function handleRouteError(res, err, reqArg = null) {
+    const req = reqArg || res?.req || null;
     const status = Number(err?.statusCode || err?.status || 500);
-    const code = err?.code || 'INTERNAL_AUTH_ERROR';
+    let code = err?.code || 'INTERNAL_AUTH_ERROR';
+    if (
+        status === 403
+        && req
+        && !req.assumedRole
+        && !req.user?.assumed_role
+        && req.user?.assumed_role_expired
+        && /FORBIDDEN|REQUIRED|ADMIN|PRIVILEGE/i.test(String(code))
+    ) {
+        code = 'ASSUMED_ROLE_EXPIRED';
+    }
     const message = status >= 500 && process.env.NODE_ENV === 'production'
         ? '認証処理中に内部エラーが発生しました。'
         : (err?.message || '認証処理に失敗しました。');
@@ -118,6 +131,7 @@ function createPasskeyAuthRouter(deps = {}) {
     const router = express.Router();
     const passkeySvc = deps.passkeyService || passkeyServiceMod;
     const sessionSvc = deps.sessionService || sessionServiceMod;
+    const sessionIdleSvc = deps.sessionIdleService || sessionIdleServiceMod;
     const env = deps.env || process.env;
 
     const requireAuth = deps.requireAuth || (async (req, res, next) => {
@@ -135,6 +149,9 @@ function createPasskeyAuthRouter(deps = {}) {
         }
         return next();
     });
+
+    // ソフトロック中でもロックモーダルから安全に参照できるミドルウェア（未指定時は requireAuth へフォールバック）
+    const requireAuthAllowLocked = deps.requireAuthAllowLocked || requireAuth;
 
     // M-09: /register/{options,verify} は通常セッション（Google OAuth / Passkey 双方の requireAuth）に加え、
     // 5 分限定 passkey_enroll_only トークンも受理する
@@ -278,8 +295,7 @@ function createPasskeyAuthRouter(deps = {}) {
                 });
             }
 
-            // パスキーログイン／ロック解除成功時に users.last_active_at と status_text を更新
-            // （未更新だと前日の last_active_at が残り /api/auth/me がアイドル超過と誤判定して強制ログアウトする）
+            // パスキーログイン／ロック解除成功時に users.last_active_at と status_text='Online' を確実に更新
             try {
                 const dbMod = require('../db.cjs');
                 const nowIso = new Date().toISOString();
@@ -288,15 +304,27 @@ function createPasskeyAuthRouter(deps = {}) {
                         dbMod.run(
                             `UPDATE users
                                 SET last_active_at = ?,
-                                    status_text = CASE WHEN status_text IS NULL OR LOWER(status_text) = 'offline' THEN 'Online' ELSE status_text END
+                                    status_text = 'Online'
                               WHERE user_uuid = ? OR CAST(id AS TEXT) = ?`,
                             [nowIso, String(result.user_id), String(result.user_id)],
                             () => resolve()
                         );
                     });
                 }
+                sessionIdleSvc.clearUserLastActiveThrottle(result.user_id);
             } catch (_) {
                 // Non-fatal in isolated unit tests without users table
+            }
+
+            // ロック解除（既存セッション Cookie あり／expected_user_id 指定時）に古い同一ユーザーの旧アクティブファミリーを整理
+            const hasExistingSessionCookie = Boolean(cookies.accessToken || cookies.refreshToken || cookies.raw?.token);
+            if ((expectedUserId || hasExistingSessionCookie) && typeof sessionSvc.revokeOtherUserSessionFamilies === 'function') {
+                await sessionSvc.revokeOtherUserSessionFamilies({
+                    tenantId,
+                    userId: result.user_id,
+                    excludeFamilyId: result.family_id,
+                    reason: 'superseded_by_passkey_unlock'
+                }).catch(() => {});
             }
 
             const secure = sessionServiceMod.isSecureCookieMode(req, env);
@@ -390,7 +418,16 @@ function createPasskeyAuthRouter(deps = {}) {
     // 3. パスキー一覧・リネーム・単体論理失効（ユーザー設定画面）
     // ------------------------------------------------------------------------
 
-    router.get('/api/auth/passkey/list', requireAuth, async (req, res) => {
+    // 本人照会（?user_id 未指定）はソフトロック中の SessionLockModal からも安全に参照できるよう requireAuthAllowLocked を適用し、
+    // 管理者による他ユーザー照会（?user_id 指定）は従来通り requireAuth（非ロック＋assumed_role 検証）を要求する
+    const requirePasskeyListAuth = (req, res, next) => {
+        if (req.query && req.query.user_id) {
+            return requireAuth(req, res, next);
+        }
+        return requireAuthAllowLocked(req, res, next);
+    };
+
+    router.get('/api/auth/passkey/list', requirePasskeyListAuth, async (req, res) => {
         try {
             const actor = resolveActor(req);
             const targetUserId = req.query?.user_id || null;
@@ -402,7 +439,7 @@ function createPasskeyAuthRouter(deps = {}) {
             });
             return res.status(200).json({ passkeys });
         } catch (err) {
-            return handleRouteError(res, err);
+            return handleRouteError(res, err, req);
         }
     });
 
@@ -530,6 +567,75 @@ function createPasskeyAuthRouter(deps = {}) {
                 : (req.body?.refresh_token || req.body?.refreshToken || cookies.refreshToken);
             const fullUrl = buildDpopExpectedUrl(req, env);
 
+            // 責務①: アクティブな Refresh Token に対してのみソフトロック／ハードタイムアウトを評価
+            // （使用済み・失効済みトークンは必ず下の rotateRefreshToken へ通して Reuse Detection を発動させる）
+            if (rawRefreshToken && typeof sessionSvc.inspectRefreshTokenFamily === 'function') {
+                const inspected = await sessionSvc.inspectRefreshTokenFamily({ tenantId, rawRefreshToken }).catch(() => null);
+                if (inspected && inspected.active && inspected.user_id) {
+                    let userRow = null;
+                    try {
+                        const dbMod = require('../db.cjs');
+                        if (dbMod && typeof dbMod.get === 'function') {
+                            userRow = await new Promise((resolve) => {
+                                dbMod.get(
+                                    'SELECT id, user_uuid, tenant_id, email, status_text, last_active_at FROM users WHERE user_uuid = ?',
+                                    [inspected.user_id],
+                                    (e, r) => resolve(e ? null : r)
+                                );
+                            });
+                        }
+                    } catch (_) {
+                        userRow = null;
+                    }
+
+                    if (userRow) {
+                        const sessionIdleMinutes = await sessionIdleSvc.getSessionIdleMinutes();
+                        const maxLockCount = await sessionIdleSvc.getSessionLockMaxCount();
+                        const idleEval = sessionIdleSvc.evaluateSessionIdleState({
+                            userRow,
+                            isPasskeySession: true,
+                            familyMeta: inspected,
+                            sessionIdleMinutes,
+                            maxLockCount
+                        });
+
+                        if (idleEval.state === 'hard_expired') {
+                            await sessionIdleSvc.applySessionHardLogout({
+                                userRow,
+                                tenantId: userRow.tenant_id || tenantId,
+                                familyId: inspected.family_id,
+                                lockCount: idleEval.lockCount,
+                                maxLockCount: idleEval.maxLockCount,
+                                sessionIdleMinutes: idleEval.sessionIdleMinutes,
+                                idleMs: idleEval.idleMs,
+                                req,
+                                res,
+                                source: '/api/auth/refresh'
+                            });
+                            return res.status(401).json({
+                                error: 'Session idle timeout exceeded. Please sign in again.',
+                                code: 'SESSION_EXPIRED'
+                            });
+                        }
+
+                        if (idleEval.state === 'soft_locked') {
+                            // ソフトロック中はトークンをローテーションせず 423 Locked を返却
+                            const lockState = await sessionIdleSvc.applySessionSoftLock({
+                                userRow,
+                                tenantId: userRow.tenant_id || tenantId,
+                                lockCount: idleEval.lockCount,
+                                maxLockCount: idleEval.maxLockCount,
+                                sessionIdleMinutes: idleEval.sessionIdleMinutes,
+                                idleMs: idleEval.idleMs,
+                                req,
+                                source: '/api/auth/refresh'
+                            });
+                            return res.status(423).json(sessionIdleSvc.buildSessionLockedPayload(lockState));
+                        }
+                    }
+                }
+            }
+
             const result = await sessionSvc.rotateRefreshToken({
                 tenantId,
                 rawRefreshToken,
@@ -559,7 +665,7 @@ function createPasskeyAuthRouter(deps = {}) {
             if (err && (err.code === 'REFRESH_TOKEN_REUSE_DETECTED' || err.code === 'DPOP_KEY_MISMATCH')) {
                 sessionServiceMod.clearSessionCookies(res, { secure });
             }
-            return handleRouteError(res, err);
+            return handleRouteError(res, err, req);
         }
     });
 
@@ -573,12 +679,14 @@ function createPasskeyAuthRouter(deps = {}) {
             }
             // R-U3 / R2-U2: Google セッション（レガシー token Cookie）でも users.user_uuid を引いて失効・監査を実行
             let legacyActor = null;
+            let legacyNumericUserId = null;
             if (!req.user && req.cookies?.token) {
                 try {
                     const jwt = require('jsonwebtoken');
                     const dbMod = require('../db.cjs');
                     const decoded = jwt.verify(req.cookies.token, sessionServiceMod.getJwtSecret());
                     if (decoded && (decoded.user_uuid || decoded.sub || decoded.id)) {
+                        if (decoded.id) legacyNumericUserId = decoded.id;
                         let resolvedUuid = decoded.user_uuid || decoded.sub || null;
                         if (!resolvedUuid && decoded.id) {
                             const uRow = await new Promise((resolve) => {
@@ -609,46 +717,57 @@ function createPasskeyAuthRouter(deps = {}) {
                     reason: 'user_logout'
                 }).catch(() => {});
             }
-            // U-12: Google セッション含むログアウト時に active_role_sessions を REVOKED にし、auth:logout / role:revoke 監査を記録
+            // U-12: ログアウト時に active_role_sessions（＋紐付き jit_leases）を REVOKED にし、
+            // users.last_active_at = NULL, status_text = 'Offline' を確実に更新
             const dbMod = require('../db.cjs');
             const auditSvc = require('../services/auditService.cjs');
             const actorId = actor?.userId || req.user?.user_uuid || req.user?.sub || null;
+            const numericUserId = req.user?.id || legacyNumericUserId || null;
             const tenantId = actor?.tenantId || req.user?.tenant_id || dbMod.DEFAULT_TENANT_ID;
-            if (actorId) {
-                const nowIso = new Date().toISOString();
-                await dbMod.withRlsTransaction('ea_app_role', { tenant_id: tenantId, actor_id: actorId }, async (tx) => {
-                    const activeRoleSess = await tx.all(
-                        `SELECT role_session_id, assumed_role, workspace_id FROM active_role_sessions
-                          WHERE tenant_id = ? AND actor_id = ? AND status = 'ACTIVE'`,
-                        [tenantId, actorId]
-                    );
-                    for (const rs of activeRoleSess) {
-                        await tx.run(
-                            `UPDATE active_role_sessions SET status = 'REVOKED', revoked_at = ?, revoked_reason = 'user_logout'
-                              WHERE tenant_id = ? AND role_session_id = ? AND status = 'ACTIVE'`,
-                            [nowIso, tenantId, rs.role_session_id]
-                        );
-                        if (auditSvc && typeof auditSvc.appendAuditEvent === 'function') {
-                            await auditSvc.appendAuditEvent({
-                                tenant_id: tenantId,
-                                workspace_id: rs.workspace_id,
-                                actor_id: actorId,
-                                actor_role: 'user',
-                                assumed_role: rs.assumed_role,
-                                role_session_id: rs.role_session_id,
-                                domain: 'auth',
-                                resource_type: 'role_session',
-                                resource_id: rs.role_session_id,
-                                action: 'role:revoke',
-                                decision: 'ALLOW',
-                                reason: 'user_logout',
-                                ip_address: getClientIp(req),
-                                user_agent: getUserAgent(req),
-                                trace_id: getTraceId(req)
-                            }).catch(() => {});
-                        }
+
+            if (actorId || numericUserId) {
+                try {
+                    if (dbMod && typeof dbMod.run === 'function') {
+                        await new Promise((resolve) => {
+                            if (actorId && numericUserId) {
+                                dbMod.run(
+                                    "UPDATE users SET last_active_at = NULL, status_text = 'Offline' WHERE user_uuid = ? OR id = ?",
+                                    [String(actorId), numericUserId],
+                                    () => resolve()
+                                );
+                            } else if (actorId) {
+                                dbMod.run(
+                                    "UPDATE users SET last_active_at = NULL, status_text = 'Offline' WHERE user_uuid = ? OR CAST(id AS TEXT) = ?",
+                                    [String(actorId), String(actorId)],
+                                    () => resolve()
+                                );
+                            } else {
+                                dbMod.run(
+                                    "UPDATE users SET last_active_at = NULL, status_text = 'Offline' WHERE id = ?",
+                                    [numericUserId],
+                                    () => resolve()
+                                );
+                            }
+                        });
                     }
+                    if (actorId) sessionIdleSvc.clearUserLastActiveThrottle(actorId);
+                    if (numericUserId) sessionIdleSvc.clearUserLastActiveThrottle(numericUserId);
+                } catch (_) {
+                    // Non-fatal in isolated tests without users table
+                }
+            }
+
+            if (actorId) {
+                await changeRoleServiceMod.revokePrivilegedSessionsForUser({
+                    tenantId,
+                    userId: actorId,
+                    reason: 'user_logout',
+                    emitAudit: true,
+                    ipAddress: getClientIp(req),
+                    userAgent: getUserAgent(req),
+                    traceId: getTraceId(req)
                 }).catch(() => {});
+
                 if (auditSvc && typeof auditSvc.appendAuditEvent === 'function') {
                     await auditSvc.appendAuditEvent({
                         tenant_id: tenantId,
@@ -672,7 +791,7 @@ function createPasskeyAuthRouter(deps = {}) {
             if (!res.headersSent) {
                 sessionServiceMod.clearSessionCookies(res, { secure });
             }
-            return handleRouteError(res, err);
+            return handleRouteError(res, err, req);
         }
     });
 
@@ -779,13 +898,13 @@ function createPasskeyAuthRouter(deps = {}) {
     // 7. テナント全体パスキーポリシー管理（テナント管理画面専用・WS 非依存）
     // ------------------------------------------------------------------------
 
-    router.get('/api/tenant/passkey-policy', requireAuth, async (req, res) => {
+    router.get('/api/tenant/passkey-policy', requireAuthAllowLocked, async (req, res) => {
         try {
             const actor = resolveActor(req);
             const result = await passkeySvc.getTenantPasskeyPolicy({ tenantId: actor.tenantId });
             return res.status(200).json(result);
         } catch (err) {
-            return handleRouteError(res, err);
+            return handleRouteError(res, err, req);
         }
     });
 

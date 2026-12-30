@@ -3,6 +3,25 @@
 本プロジェクトのすべての主要な変更履歴は本ファイルに記録されます。
 フォーマットは [Keep a Changelog](https://keepachangelog.com/ja/1.0.0/) に準拠し、バージョン番号は [セマンティック バージョニング](https://semver.org/lang/ja/) に従います。
 
+## [EA-Core v2.0.0-beta.6] - 2026-12-30
+
+### 🔀 自動ログアウト（離席ソフトロック）と Change Role 時限自動復帰の完全分離
+- **通常セッション離席保護（責務①）の統一と `423 Locked` 分離 (`server/services/sessionIdleService.cjs`, `server/index.cjs`, `server/routes/passkeyAuth.cjs`, `server/routes/coreHostApi.cjs`, `server/services/sessionService.cjs`)**:
+  - Passkey / Legacy 両セッションで同一の無操作ルール（`sessionIdleMinutes` 1〜60 分 × `sessionLockMaxCount` 1〜24 回）を適用し、ソフトロック応答を **`423 Locked` (`SESSION_LOCKED`)**、完全失効を **`401 Unauthorized` (`SESSION_EXPIRED`)** に厳格分離（10 分 Access Token の通常期限切れ時は引き続き Refresh Token Cookie を保持）。
+  - `requireAuth` / `requireAgentOrUserAuth` / `/api/core/host/*` で実操作 API 実行時に 30 秒スロットルで `users.last_active_at` を自動更新（パッシブポーリングは除外）。
+  - 離席ソフトロック・強制ログアウト発火時に昇格中の `active_role_sessions`（＋紐付き `jit_leases`）をサーバー側で即時 `REVOKED` ＆監査記録（ZTA 準拠）。
+  - ロック画面から参照する `GET /api/tenant/passkey-policy`・本人向け `GET /api/auth/passkey/list` をロック中も参照可能に修正し、`POST /api/auth/logout` の状態クリア漏れおよび `passkey_credentials` → `user_passkeys` テーブル名誤記（`server/index.cjs`, `server/services/iamService.cjs`）を解消。
+- **Change Role 時限自動復帰（責務②）の独立化 (`server/index.cjs`, `server/routes/iamChangeRole.cjs`, `server/routes/audit.cjs`, `server/services/changeRoleService.cjs`)**:
+  - `requireAuth` と `attachAssumedRole` の二重検証を解消し、期限切れ／失効済み `X-Assumed-Role-Token` でも通常 API や `GET /api/auth/active-role` を `401` で落とさず通常 `user` へ優雅に自動フォールバック＋`X-Assumed-Role-Status: expired|revoked` ヘッダー（CORS `exposedHeaders` 公開含む）を返却。特権必須 API のみ **`403 Forbidden` (`ASSUMED_ROLE_EXPIRED`)** を返却。
+- **フロントエンド操作検知・マルチタブ同期・UX 明確化 (`src/App.jsx`, `src/utils/iframeActivity.js`, `src/utils/sessionSync.js`, `src/utils/privilegedFetch.js`, `src/components/SessionLockModal.jsx`, `src/components/ChangeRoleSwitcher.jsx`, `src/components/Desktop.jsx`, `src/components/MenuBar.jsx`, `src/apps/SystemSettings.jsx`, 各 iframe ホスト)**:
+  - 信頼境界検証付き `iframe` 活動伝播（5 箇所）および `BroadcastChannel` によるマルチタブ同期を導入し、作業中の誤ソフトロックを解消。ロック中は未読ポーリング等を停止。
+  - `App.jsx` を Change Role 状態の単一ソースに統合し、期限満了時はログインを継続したままデスクトップ右上に自動復帰トーストを表示、離席ロック時は `SessionLockModal` に自動復帰した特権ロール名を明記。
+  - 設定画面保存時の `ea-config-updated` 即時反映・範囲統一（1〜60 分 / 1〜24 回）および 2 つのタイマーの独立性説明を追加。
+- **E2E・セキュリティテスト拡充 (`server/tests/session_idle_change_role_separation.test.cjs`)**:
+  - 統一ソフトロック `423`・ロック時特権即時失効・10 分 Access Token リフレッシュ維持・Change Role 期限切れ優雅フォールバック・スロットル付き `last_active_at` 更新を網羅検証（`npm run test:security` 全 26 件 PASS、`npm run build` 成功）。
+
+---
+
 ## [EA-Core v2.0.0-beta.5] - 2026-12-30
 
 ### ⏱️ 作業中強制ログアウト修正 ＆ 無操作ソフトロック時間（`sessionIdleMinutes`）のパラメータ化

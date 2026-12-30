@@ -31,8 +31,54 @@ const MIN_REASON_LENGTH = 10;
 const MAX_REASON_LENGTH = 500;
 const ASSUMED_ROLE_AUDIENCE = 'ea-core-admin-api';
 
-// 即時失効を保証するための短命セッションキャッシュ（Revoke 時に同期パージ）
-const revokedSessionIds = new Set();
+// 即時失効を保証するための短命セッションキャッシュ（TTL + 上限サイズでメモリリーク防止）
+const REVOKED_CACHE_DEFAULT_TTL_MS = (MAX_TTL_MINUTES + 15) * 60 * 1000;
+const REVOKED_CACHE_MAX_ENTRIES = 10000;
+const revokedSessionIds = new Map();
+
+function pruneRevokedSessionCache(nowMs = Date.now()) {
+    for (const [sid, expMs] of revokedSessionIds.entries()) {
+        if (expMs <= nowMs) {
+            revokedSessionIds.delete(sid);
+        }
+    }
+    if (revokedSessionIds.size > REVOKED_CACHE_MAX_ENTRIES) {
+        const overflow = revokedSessionIds.size - REVOKED_CACHE_MAX_ENTRIES;
+        let removed = 0;
+        for (const sid of revokedSessionIds.keys()) {
+            revokedSessionIds.delete(sid);
+            removed++;
+            if (removed >= overflow) break;
+        }
+    }
+}
+
+function markSessionRevoked(roleSessionId, expiresAtIso = null) {
+    if (!roleSessionId) return;
+    const nowMs = Date.now();
+    if (revokedSessionIds.size >= REVOKED_CACHE_MAX_ENTRIES) {
+        pruneRevokedSessionCache(nowMs);
+    }
+    let expMs = nowMs + REVOKED_CACHE_DEFAULT_TTL_MS;
+    if (expiresAtIso) {
+        const parsed = new Date(expiresAtIso).getTime();
+        if (Number.isFinite(parsed)) {
+            expMs = Math.max(nowMs + 5 * 60 * 1000, parsed + 15 * 60 * 1000);
+        }
+    }
+    revokedSessionIds.set(roleSessionId, expMs);
+}
+
+function isSessionRevokedInCache(roleSessionId) {
+    if (!roleSessionId) return false;
+    const expMs = revokedSessionIds.get(roleSessionId);
+    if (expMs === undefined) return false;
+    if (expMs <= Date.now()) {
+        revokedSessionIds.delete(roleSessionId);
+        return false;
+    }
+    return true;
+}
 
 function resolveJwtSecret(deps = {}) {
     if (typeof deps.getJwtSecret === 'function') {
@@ -227,7 +273,7 @@ async function assumeRole(params, deps = {}) {
                       WHERE tenant_id = ? AND role_session_id = ? AND status = 'ACTIVE'`,
                     [nowIso, `Superseded by new assume-role (${targetRole})`, tenantId, oldSess.role_session_id]
                 );
-                revokedSessionIds.add(oldSess.role_session_id);
+                markSessionRevoked(oldSess.role_session_id);
                 await appendAuditFailClosed(tx, {
                     tenant_id: tenantId,
                     workspace_id: oldSess.workspace_id,
@@ -444,7 +490,7 @@ async function revokeRole(params, deps = {}) {
                 }
             }
 
-            revokedSessionIds.add(roleSessionId);
+            markSessionRevoked(roleSessionId);
 
             await appendAuditFailClosed(tx, {
                 tenant_id: tenantId,
@@ -544,7 +590,7 @@ async function forceRevokeRoleSession(params, deps = {}) {
                 [nowIso, tenantId, l.lease_id]
             );
         }
-        revokedSessionIds.add(targetRoleSessionId);
+        markSessionRevoked(targetRoleSessionId);
 
         await appendAuditFailClosed(tx, {
             tenant_id: tenantId,
@@ -592,14 +638,36 @@ async function verifyAssumedRoleToken(token, expectedUserUuid = null, deps = {})
             throw new Error('Invalid token type');
         }
     } catch (err) {
-        throw new ZtaSecurityError(401, 'INVALID_ASSUMED_ROLE_TOKEN', `Assumed-Role トークンが無効または期限切れです: ${err.message}`);
+        const isExpired = err && err.name === 'TokenExpiredError';
+        const secErr = new ZtaSecurityError(
+            401,
+            'INVALID_ASSUMED_ROLE_TOKEN',
+            `Assumed-Role トークンが無効または期限切れです: ${err.message}`,
+            { assumed_role_status: isExpired ? 'expired' : 'invalid' }
+        );
+        secErr.assumedRoleStatus = isExpired ? 'expired' : 'invalid';
+        throw secErr;
     }
 
     if (expectedUserUuid && String(decoded.sub) !== String(expectedUserUuid)) {
-        throw new ZtaSecurityError(403, 'TOKEN_SUBJECT_MISMATCH', 'Assumed-Role トークンの主体が現在セッションと一致しません。');
+        const secErr = new ZtaSecurityError(
+            403,
+            'TOKEN_SUBJECT_MISMATCH',
+            'Assumed-Role トークンの主体が現在セッションと一致しません。',
+            { assumed_role_status: 'invalid' }
+        );
+        secErr.assumedRoleStatus = 'invalid';
+        throw secErr;
     }
-    if (!decoded.role_session_id || revokedSessionIds.has(decoded.role_session_id)) {
-        throw new ZtaSecurityError(403, 'ROLE_SESSION_REVOKED', 'ロールセッションは既に失効しています。');
+    if (!decoded.role_session_id || isSessionRevokedInCache(decoded.role_session_id)) {
+        const secErr = new ZtaSecurityError(
+            403,
+            'ROLE_SESSION_REVOKED',
+            'ロールセッションは既に失効しています。',
+            { assumed_role_status: 'revoked' }
+        );
+        secErr.assumedRoleStatus = 'revoked';
+        throw secErr;
     }
 
     const rlsCtx = {
@@ -620,7 +688,20 @@ async function verifyAssumedRoleToken(token, expectedUserUuid = null, deps = {})
             || new Date(session.expires_at).getTime() <= Date.now()
             || String(session.actor_id) !== String(decoded.sub)
             || session.assumed_role !== decoded.assumed_role) {
-            throw new ZtaSecurityError(403, 'ROLE_SESSION_EXPIRED_OR_INVALID', 'ロールセッションが失効しているか、クレーム改ざんが検出されました。');
+            let reasonStatus = 'expired';
+            if (session && session.status === 'REVOKED') {
+                reasonStatus = 'revoked';
+            } else if (!session || String(session.actor_id) !== String(decoded.sub) || session.assumed_role !== decoded.assumed_role) {
+                reasonStatus = 'invalid';
+            }
+            const secErr = new ZtaSecurityError(
+                403,
+                'ROLE_SESSION_EXPIRED_OR_INVALID',
+                'ロールセッションが失効しているか、クレーム改ざんが検出されました。',
+                { assumed_role_status: reasonStatus }
+            );
+            secErr.assumedRoleStatus = reasonStatus;
+            throw secErr;
         }
 
         let activeLease = null;
@@ -636,7 +717,15 @@ async function verifyAssumedRoleToken(token, expectedUserUuid = null, deps = {})
                 || new Date(lease.expires_at).getTime() <= Date.now()
                 || String(lease.grantee_user_id) !== String(decoded.sub)
                 || lease.target_role !== session.assumed_role) {
-                throw new ZtaSecurityError(403, 'JIT_LEASE_EXPIRED_OR_REVOKED', 'JIT リースが失効または無効です。');
+                const reasonStatus = lease && lease.status === 'REVOKED' ? 'revoked' : 'expired';
+                const secErr = new ZtaSecurityError(
+                    403,
+                    'JIT_LEASE_EXPIRED_OR_REVOKED',
+                    'JIT リースが失効または無効です。',
+                    { assumed_role_status: reasonStatus }
+                );
+                secErr.assumedRoleStatus = reasonStatus;
+                throw secErr;
             }
             activeLease = lease;
         }
@@ -660,13 +749,30 @@ async function verifyAssumedRoleToken(token, expectedUserUuid = null, deps = {})
 /**
  * GET /api/auth/active-role
  */
-async function getActiveRoleStatus({ tenantId = db.DEFAULT_TENANT_ID, actorId, assumedRoleToken = null }, deps = {}) {
+async function getActiveRoleStatus({
+    tenantId = db.DEFAULT_TENANT_ID,
+    actorId,
+    assumedRoleToken = null,
+    preVerifiedSession = undefined,
+    preExpiredStatus = null
+}, deps = {}) {
     let activeSession = null;
-    if (assumedRoleToken) {
+    let expired = false;
+    let expiredReason = null;
+
+    if (preVerifiedSession !== undefined) {
+        activeSession = preVerifiedSession;
+        if (!activeSession && preExpiredStatus) {
+            expired = true;
+            expiredReason = preExpiredStatus;
+        }
+    } else if (assumedRoleToken) {
         try {
             activeSession = await verifyAssumedRoleToken(assumedRoleToken, actorId, deps);
-        } catch (_) {
+        } catch (err) {
             activeSession = null;
+            expired = true;
+            expiredReason = err?.assumedRoleStatus || err?.details?.assumed_role_status || 'expired';
         }
     }
 
@@ -685,8 +791,9 @@ async function getActiveRoleStatus({ tenantId = db.DEFAULT_TENANT_ID, actorId, a
         );
         const nowMs = Date.now();
         // R-U4: メモリトークンが無い（リロード直後等）場合でも DB 上に ACTIVE セッションがあれば返し、フロントで孤児セッション自動 revoke できるようにする
+        // ただし期限切れ／失効済みトークンが明示送信された場合は、古いセッションを再返却せず期限切れ通知を優先
         let resolvedActiveSession = activeSession;
-        if (!resolvedActiveSession) {
+        if (!resolvedActiveSession && !expired) {
             const dbActive = await tx.get(
                 `SELECT role_session_id, tenant_id, workspace_id, actor_id, assumed_role, expires_at
                    FROM active_role_sessions
@@ -712,6 +819,8 @@ async function getActiveRoleStatus({ tenantId = db.DEFAULT_TENANT_ID, actorId, a
             operation_mode: operationMode,
             base_role: 'user',
             active_session: resolvedActiveSession,
+            expired,
+            expired_reason: expired ? expiredReason : null,
             assumeable_roles: assumeableRoles.map((r) => ({
                 role_id: r.role_id,
                 effective_after: r.effective_after,
@@ -726,6 +835,7 @@ async function getActiveRoleStatus({ tenantId = db.DEFAULT_TENANT_ID, actorId, a
  * TTL 満了セッション・リースの自動失効スイープ（system:scheduler 主体で監査記録）
  */
 async function expireStaleSessionsAndLeases(tenantId = db.DEFAULT_TENANT_ID, deps = {}) {
+    pruneRevokedSessionCache();
     const rlsCtx = {
         tenant_id: tenantId,
         actor_id: SYSTEM_SCHEDULER_ACTOR_ID,
@@ -750,7 +860,7 @@ async function expireStaleSessionsAndLeases(tenantId = db.DEFAULT_TENANT_ID, dep
                       WHERE tenant_id = ? AND role_session_id = ? AND status = 'ACTIVE'`,
                     [nowIso, tenantId, s.role_session_id]
                 );
-                revokedSessionIds.add(s.role_session_id);
+                markSessionRevoked(s.role_session_id, s.expires_at);
                 await appendAuditFailClosed(tx, {
                     tenant_id: tenantId,
                     workspace_id: s.workspace_id,
@@ -812,13 +922,62 @@ async function expireStaleSessionsAndLeases(tenantId = db.DEFAULT_TENANT_ID, dep
 }
 
 /**
- * 第5章 pdp_revoke_privileged_sessions() 連携ヘルパー（第7章 5 経路からの特権セッション一括失効）
+ * 全アクティブテナントを対象に TTL 満了セッション・リースを一括スイープ
  */
-async function revokePrivilegedSessionsForUser({ tenantId, userId, passkeyId = null, reason = 'security_revocation' }, txOverride = null) {
+async function expireStaleSessionsAndLeasesForAllTenants(deps = {}) {
+    pruneRevokedSessionCache();
+    let tenantIds = [];
+    try {
+        const rows = await new Promise((resolve, reject) => {
+            db.all(`SELECT tenant_id FROM tenants`, [], (err, res) => {
+                if (err) reject(err);
+                else resolve(res || []);
+            });
+        });
+        tenantIds = rows.map((r) => r.tenant_id).filter(Boolean);
+    } catch (_) {
+        tenantIds = [];
+    }
+    if (tenantIds.length === 0) {
+        tenantIds = [db.DEFAULT_TENANT_ID];
+    }
+
+    let totalSessions = 0;
+    let totalLeases = 0;
+    for (const tid of tenantIds) {
+        try {
+            const res = await expireStaleSessionsAndLeases(tid, deps);
+            totalSessions += res.expired_sessions || 0;
+            totalLeases += res.expired_leases || 0;
+        } catch (_) {
+            // 1 テナントの失敗で他テナントのスイープを止めない
+        }
+    }
+    return {
+        tenants_checked: tenantIds.length,
+        expired_sessions: totalSessions,
+        expired_leases: totalLeases
+    };
+}
+
+/**
+ * 第5章 pdp_revoke_privileged_sessions() 連携ヘルパー（第7章 5 経路・ソフトロック・強制ログアウトからの特権セッション一括失効）
+ */
+async function revokePrivilegedSessionsForUser({
+    tenantId,
+    userId,
+    passkeyId = null,
+    reason = 'security_revocation',
+    emitAudit = false,
+    ipAddress = '127.0.0.1',
+    userAgent = 'ea-core/1.0',
+    traceId = null
+}, txOverride = null, deps = {}) {
     const runInTx = async (tx) => {
         const nowIso = new Date().toISOString();
+        const operationMode = emitAudit ? await getTenantOperationMode(tx, tenantId) : 'solo';
         const sessions = await tx.all(
-            `SELECT role_session_id FROM active_role_sessions
+            `SELECT role_session_id, assumed_role, workspace_id, expires_at FROM active_role_sessions
               WHERE tenant_id = ? AND actor_id = ? AND status = 'ACTIVE'
                 AND (? IS NULL OR passkey_id = ?)`,
             [tenantId, userId, passkeyId, passkeyId]
@@ -829,10 +988,10 @@ async function revokePrivilegedSessionsForUser({ tenantId, userId, passkeyId = n
                   WHERE tenant_id = ? AND role_session_id = ? AND status = 'ACTIVE'`,
                 [nowIso, reason, tenantId, s.role_session_id]
             );
-            revokedSessionIds.add(s.role_session_id);
+            markSessionRevoked(s.role_session_id, s.expires_at);
         }
         const leases = await tx.all(
-            `SELECT lease_id FROM jit_leases
+            `SELECT lease_id, target_role, domain, workspace_id FROM jit_leases
               WHERE tenant_id = ? AND grantee_user_id = ? AND status = 'ACTIVE'`,
             [tenantId, userId]
         );
@@ -843,11 +1002,41 @@ async function revokePrivilegedSessionsForUser({ tenantId, userId, passkeyId = n
                 [nowIso, tenantId, l.lease_id]
             );
         }
+        if (emitAudit && sessions.length > 0) {
+            const effectiveTraceId = traceId || crypto.randomUUID();
+            for (const s of sessions) {
+                await appendAuditFailClosed(tx, {
+                    tenant_id: tenantId,
+                    workspace_id: s.workspace_id || null,
+                    actor_id: userId,
+                    actor_role: 'user',
+                    assumed_role: s.assumed_role,
+                    role_session_id: s.role_session_id,
+                    operation_mode: operationMode,
+                    reason,
+                    domain: 'auth',
+                    resource_type: 'role_session',
+                    resource_id: s.role_session_id,
+                    action: 'role:revoke',
+                    decision: 'ALLOW',
+                    diff_after: {
+                        trigger: reason,
+                        revoked_jit_lease_ids: leases.map((l) => l.lease_id)
+                    },
+                    trace_id: effectiveTraceId,
+                    ip_address: ipAddress,
+                    user_agent: userAgent
+                }, deps);
+            }
+        }
+        const revokedRoles = sessions.map((s) => s.assumed_role).filter(Boolean);
         return {
             revoked_role_sessions: sessions.length,
             revoked_jit_leases: leases.length,
             revoked_session_ids: sessions.map((s) => s.role_session_id),
-            revoked_lease_ids: leases.map((l) => l.lease_id)
+            revoked_lease_ids: leases.map((l) => l.lease_id),
+            revoked_roles: revokedRoles,
+            revoked_role: revokedRoles[0] || null
         };
     };
 
@@ -857,7 +1046,8 @@ async function revokePrivilegedSessionsForUser({ tenantId, userId, passkeyId = n
     return db.withRlsTransaction('ea_pdp_control_writer', {
         tenant_id: tenantId,
         actor_id: SYSTEM_SCHEDULER_ACTOR_ID,
-        assumed_role: 'root-breakglass'
+        assumed_role: 'root-breakglass',
+        is_system_scheduler: true
     }, runInTx);
 }
 
@@ -873,5 +1063,8 @@ module.exports = {
     verifyAssumedRoleToken,
     getActiveRoleStatus,
     expireStaleSessionsAndLeases,
-    revokePrivilegedSessionsForUser
+    expireStaleSessionsAndLeasesForAllTenants,
+    revokePrivilegedSessionsForUser,
+    pruneRevokedSessionCache,
+    _revokedSessionIds: revokedSessionIds
 };

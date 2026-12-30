@@ -5,6 +5,7 @@ const db = require('../db.cjs');
 const auditDb = require('../auditDb.cjs');
 const llmAdapter = require('../services/llmAdapter.cjs');
 const sessionService = require('../services/sessionService.cjs');
+const sessionIdleService = require('../services/sessionIdleService.cjs');
 const pluginManager = require('../services/pluginManager.cjs');
 const { getAllMcpToolsForGemini, callMcpTool, getMcpMetadata } = require('../mcpClient.cjs');
 const mcpHarnessService = require('../services/mcpHarnessService.cjs');
@@ -21,7 +22,9 @@ function createCoreHostRouter(helpers = {}) {
         getCalendarClient,
         resolveLocalAiHost,
         isUserOffline,
-        isExternalUser
+        isExternalUser,
+        touchUserLastActive = sessionIdleService.touchUserLastActive,
+        isPassivePollingRequest = sessionIdleService.isPassivePollingRequest
     } = helpers;
 
     const LEVEL_RANK = { none: 0, read: 1, execute: 2, manage: 3 };
@@ -87,6 +90,11 @@ function createCoreHostRouter(helpers = {}) {
                 allowed_actions: [],
                 native_language: decoded.native_language || 'ja'
             };
+            // プラグイン iframe からの実操作 API 成功時に users.last_active_at をスロットル更新
+            // （GET /api/core/host/users 等のパッシブポーリングは除外）
+            if (req.user.id && typeof touchUserLastActive === 'function' && !isPassivePollingRequest(req)) {
+                touchUserLastActive(req.user.id);
+            }
             next();
         } catch (err) {
             return res.status(401).json({ error: 'Invalid or expired Agent JWT' });

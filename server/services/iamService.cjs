@@ -484,7 +484,7 @@ async function verifyReauthProofAdapter(tx, params, deps = {}) {
     if (method !== 'webauthn_passkey') {
         try {
             const activeCred = await tx.get(
-                `SELECT credential_id_hash FROM passkey_credentials
+                `SELECT passkey_id, credential_id_hash FROM user_passkeys
                   WHERE tenant_id = ? AND user_id = ? AND status = 'ACTIVE' LIMIT 1`,
                 [tenantId, actorId]
             );

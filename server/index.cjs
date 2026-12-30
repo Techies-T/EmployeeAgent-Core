@@ -19,6 +19,7 @@ const pluginManager = require('./services/pluginManager.cjs');
 const ztaPdpService = require('./services/ztaPdpService.cjs');
 const net = require('net');
 const sessionService = require('./services/sessionService.cjs');
+const sessionIdleService = require('./services/sessionIdleService.cjs');
 const passkeyService = require('./services/passkeyService.cjs');
 const auditService = require('./services/auditService.cjs');
 const iamService = require('./services/iamService.cjs');
@@ -146,38 +147,20 @@ function getContextHashes(req) {
     return { ipHash, uaHash, ip, ua };
 }
 
-// UI側のZTAセッションアイドルタイムアウト（デフォルト: 5分 × 6回 = 計30分で強制ログアウト）
-const DEFAULT_SESSION_IDLE_MINUTES = 5;
-const DEFAULT_SESSION_LOCK_MAX_COUNT = 6;
-let cachedSessionIdleTimeoutMs = DEFAULT_SESSION_IDLE_MINUTES * 60 * 1000;
+// UI側のZTAセッションアイドルタイムアウト（デフォルト: 5分 × 6回 = 計30分で強制ログアウト、設定上限: 1〜60分 / 1〜24回）
+const DEFAULT_SESSION_IDLE_MINUTES = sessionIdleService.DEFAULT_SESSION_IDLE_MINUTES;
+const DEFAULT_SESSION_LOCK_MAX_COUNT = sessionIdleService.DEFAULT_SESSION_LOCK_MAX_COUNT;
 
 async function getSessionIdleMinutes() {
-    try {
-        const raw = await db.getSetting('SESSION_IDLE_MINUTES');
-        const parsed = parseInt(raw, 10);
-        if (!isNaN(parsed) && parsed >= 1 && parsed <= 120) {
-            cachedSessionIdleTimeoutMs = parsed * 60 * 1000;
-            return parsed;
-        }
-    } catch (_) {}
-    cachedSessionIdleTimeoutMs = DEFAULT_SESSION_IDLE_MINUTES * 60 * 1000;
-    return DEFAULT_SESSION_IDLE_MINUTES;
+    return sessionIdleService.getSessionIdleMinutes(db);
 }
 
 async function getSessionIdleTimeoutMs() {
-    const mins = await getSessionIdleMinutes();
-    return mins * 60 * 1000;
+    return sessionIdleService.getSessionIdleTimeoutMs(db);
 }
 
 async function getSessionLockMaxCount() {
-    try {
-        const raw = await db.getSetting('SESSION_LOCK_MAX_COUNT');
-        const parsed = parseInt(raw, 10);
-        if (!isNaN(parsed) && parsed >= 1 && parsed <= 48) {
-            return parsed;
-        }
-    } catch (_) {}
-    return DEFAULT_SESSION_LOCK_MAX_COUNT;
+    return sessionIdleService.getSessionLockMaxCount(db);
 }
 
 // Legacy hand-rolled WebAuthn challenge map & Host-header RP ID helpers removed
@@ -239,7 +222,7 @@ function isUserOffline(user, currentLoginUserId = null) {
     if (statusLower === 'offline') return true;
     if (!user.last_active_at) return true;
     const lastActiveMs = new Date(user.last_active_at).getTime();
-    if (isNaN(lastActiveMs) || (Date.now() - lastActiveMs > cachedSessionIdleTimeoutMs)) {
+    if (isNaN(lastActiveMs) || (Date.now() - lastActiveMs > sessionIdleService.getCachedSessionIdleTimeoutMs())) {
         return true;
     }
     if (currentLoginUserId && Number(user.id) === Number(currentLoginUserId)) return false;
@@ -331,10 +314,10 @@ const SANDBOX_WIDGET_CORS_PREFIXES = ['/plugin-proxy/', '/api/core/host/'];
 app.use(cors((req, callback) => {
     const origin = req.headers.origin;
     if (!origin) {
-        return callback(null, { origin: true, credentials: true });
+        return callback(null, { origin: true, credentials: true, exposedHeaders: ['X-Assumed-Role-Status'] });
     }
     if (allowedOriginSet.has(origin)) {
-        return callback(null, { origin: true, credentials: true });
+        return callback(null, { origin: true, credentials: true, exposedHeaders: ['X-Assumed-Role-Status'] });
     }
     if (origin === 'null' && SANDBOX_WIDGET_CORS_PREFIXES.some((prefix) => req.path.startsWith(prefix))) {
         return callback(null, { origin: 'null', credentials: false });
@@ -718,18 +701,20 @@ app.post('/api/config', requireAuthIfConfigured, async (req, res) => {
             geminiLiveDefaultModel !== undefined || sessionIdleMinutes !== undefined || sessionLockMaxCount !== undefined
         );
         if (hasSystemConfigPayload && !hasSysSettings) {
+            const code = (!assumedRole && req.user?.assumed_role_expired) ? 'ASSUMED_ROLE_EXPIRED' : 'CHANGE_ROLE_REQUIRED';
             return res.status(403).json({
                 error: 'システム設定（API キー等）の保存には iam-admin または pdp-admin への Change Role が必要です。',
-                code: 'CHANGE_ROLE_REQUIRED'
+                code
             });
         }
 
         // M-28: SSRF 防止のため外部接続先 URL 設定時は Change Role 必須＋メタデータ IP 検証
         if (mcpServerEndpoint !== undefined || mcpTokenUrl !== undefined || localAiHost !== undefined) {
             if (!hasMcpAssumed && !hasControlAssumed) {
+                const code = (!assumedRole && req.user?.assumed_role_expired) ? 'ASSUMED_ROLE_EXPIRED' : 'CHANGE_ROLE_REQUIRED';
                 return res.status(403).json({
                     error: 'MCP / Local AI エンドポイントの変更には mcp-admin または pdp-admin の Change Role が必要です。',
-                    code: 'CHANGE_ROLE_REQUIRED'
+                    code
                 });
             }
             try {
@@ -806,12 +791,12 @@ app.post('/api/config', requireAuthIfConfigured, async (req, res) => {
                 await db.setSetting('GEMINI_LIVE_DEFAULT_MODEL', geminiLiveDefaultModel);
             }
             if (sessionIdleMinutes !== undefined) {
-                const parsedIdle = Math.max(1, Math.min(120, parseInt(sessionIdleMinutes, 10) || DEFAULT_SESSION_IDLE_MINUTES));
+                const parsedIdle = sessionIdleService.clampSessionIdleMinutes(sessionIdleMinutes);
                 await db.setSetting('SESSION_IDLE_MINUTES', parsedIdle.toString());
-                cachedSessionIdleTimeoutMs = parsedIdle * 60 * 1000;
+                sessionIdleService.setCachedSessionIdleTimeoutMs(parsedIdle * 60 * 1000);
             }
             if (sessionLockMaxCount !== undefined) {
-                const parsedMax = Math.max(1, Math.min(48, parseInt(sessionLockMaxCount, 10) || DEFAULT_SESSION_LOCK_MAX_COUNT));
+                const parsedMax = sessionIdleService.clampSessionLockMaxCount(sessionLockMaxCount);
                 await db.setSetting('SESSION_LOCK_MAX_COUNT', parsedMax.toString());
             }
         }
@@ -1059,6 +1044,11 @@ const requireMcpAdminPermission = (req, res, next) => {
     }
     if (allowed.includes('*') || allowed.includes('action:manage_mcp_servers') || allowed.includes('action:manage_system_settings')) {
         next();
+    } else if (!assumedRole && req.user?.assumed_role_expired) {
+        res.status(403).json({
+            error: 'Assumed role session has expired. Please re-assume the role.',
+            code: 'ASSUMED_ROLE_EXPIRED'
+        });
     } else {
         res.status(403).json({ error: 'Permission denied' });
     }
@@ -1891,100 +1881,87 @@ app.get('/api/auth/me', (req, res) => {
             if (!dbErr && user) {
                 const isVerifiedPasskeyFamily = Boolean(decoded.family_id && decoded.auth_method === 'webauthn_passkey');
                 const tenantId = user.tenant_id || decoded.tenant_id || db.DEFAULT_TENANT_ID;
-                let isSoftLocked = false;
-                let lockCount = 0;
                 const sessionIdleMinutes = await getSessionIdleMinutes();
-                const sessionIdleTimeoutMs = sessionIdleMinutes * 60 * 1000;
                 const maxLockCount = await getSessionLockMaxCount();
+                let familyMeta = null;
 
                 if (isVerifiedPasskeyFamily) {
                     const famCheck = await sessionService.verifySessionFamilyActive(
                         tenantId,
                         decoded.family_id,
-                        user.user_uuid || decoded.user_id || decoded.sub
+                        user.user_uuid || decoded.user_id || decoded.sub,
+                        { skipIdleRevoke: true }
                     );
                     if (!famCheck || !famCheck.active) {
                         clearSessionCookie(req, res);
                         return res.status(401).json({ error: 'Session family revoked or expired.', code: 'SESSION_REVOKED' });
                     }
+                    familyMeta = famCheck.family || null;
+                }
+
+                // Passkey / Legacy 統一アイドル評価 (sessionIdleMinutes × sessionLockMaxCount)
+                const idleEval = sessionIdleService.evaluateSessionIdleState({
+                    userRow: user,
+                    isPasskeySession: isVerifiedPasskeyFamily,
+                    familyMeta,
+                    sessionIdleMinutes,
+                    maxLockCount
+                });
+
+                if (idleEval.state === 'hard_expired') {
+                    await sessionIdleService.applySessionHardLogout({
+                        userRow: user,
+                        tenantId,
+                        familyId: isVerifiedPasskeyFamily ? decoded.family_id : null,
+                        lockCount: idleEval.lockCount,
+                        maxLockCount: idleEval.maxLockCount,
+                        sessionIdleMinutes: idleEval.sessionIdleMinutes,
+                        idleMs: idleEval.idleMs,
+                        req,
+                        res,
+                        clearSessionCookieFn: clearSessionCookie,
+                        safeAuditLog,
+                        source: '/api/auth/me'
+                    });
+                    return res.status(401).json({
+                        error: 'Session idle timeout exceeded maximum lock cycles. Please sign in again.',
+                        code: 'SESSION_EXPIRED'
+                    });
+                }
+
+                let isSoftLocked = false;
+                let lockCount = 0;
+                let revokedRole = null;
+                let hasPasskeys = false;
+
+                if (idleEval.state === 'soft_locked') {
+                    isSoftLocked = true;
+                    lockCount = idleEval.lockCount;
+                    const lockState = await sessionIdleService.applySessionSoftLock({
+                        userRow: user,
+                        tenantId,
+                        lockCount: idleEval.lockCount,
+                        maxLockCount: idleEval.maxLockCount,
+                        sessionIdleMinutes: idleEval.sessionIdleMinutes,
+                        idleMs: idleEval.idleMs,
+                        req,
+                        source: '/api/auth/me',
+                        safeAuditLog
+                    });
+                    revokedRole = lockState.revokedRole;
+                    hasPasskeys = lockState.hasPasskeys;
+                } else {
                     if (req.query.active === '1') {
+                        // ソフトロック中でない通常時かつ明示的アクティブ通知のみ last_active_at を更新する
                         const nowIso = new Date().toISOString();
                         user.last_active_at = nowIso;
                         db.run(
                             "UPDATE users SET last_active_at = ?, status_text = CASE WHEN status_text IS NULL OR LOWER(status_text) = 'offline' THEN 'Online' ELSE status_text END WHERE id = ?",
                             [nowIso, user.id]
                         );
+                        sessionIdleService.touchUserLastActive(user.id, { force: true });
                     }
-                } else {
-                    const hardLogoutTimeoutMs = maxLockCount * sessionIdleTimeoutMs;
-
-                    // ZTA セッション完全終了判定 (明示的ログアウト済 or 強制ログアウト済)
-                    if (!user.last_active_at) {
-                        clearSessionCookie(req, res);
-                        return res.status(401).json({
-                            error: 'Session has been terminated. Please sign in again.',
-                            code: 'SESSION_EXPIRED'
-                        });
-                    }
-
-                    const lastActiveMs = new Date(user.last_active_at).getTime();
-                    const idleMs = Date.now() - lastActiveMs;
-
-                    if (isNaN(lastActiveMs) || idleMs >= hardLogoutTimeoutMs) {
-                        db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [user.id]);
-                        safeAuditLog({
-                            userId: user.id,
-                            userEmail: user.email,
-                            eventType: 'session_timeout',
-                            action: `ZTA Forced Logout (${maxLockCount} Idle Cycles Exceeded - /api/auth/me)`,
-                            status: 'blocked',
-                            req: req,
-                            details: {
-                                reason: 'max_lock_cycles_exceeded',
-                                lastActiveAt: user.last_active_at,
-                                idleMinutes: Math.round(idleMs / 60000),
-                                maxLockCount,
-                                idleTimeoutMinutesPerCycle: sessionIdleMinutes
-                            }
-                        });
-                        clearSessionCookie(req, res);
-                        return res.status(401).json({
-                            error: 'Session idle timeout exceeded maximum lock cycles. Please sign in again.',
-                            code: 'SESSION_EXPIRED'
-                        });
-                    }
-
-                    isSoftLocked = idleMs >= sessionIdleTimeoutMs || (user.status_text || '').toLowerCase() === 'offline';
-                    lockCount = isSoftLocked
-                        ? Math.min(maxLockCount, Math.max(1, Math.floor(idleMs / sessionIdleTimeoutMs) || 1))
-                        : 0;
-
-                    if (isSoftLocked) {
-                        if ((user.status_text || '').toLowerCase() !== 'offline') {
-                            user.status_text = 'Offline';
-                            db.run("UPDATE users SET status_text = 'Offline' WHERE id = ?", [user.id]);
-                            safeAuditLog({
-                                userId: user.id,
-                                userEmail: user.email,
-                                eventType: 'session_timeout',
-                                action: `ZTA Session Soft Lock (Cycle ${lockCount}/${maxLockCount} - /api/auth/me)`,
-                                status: 'success',
-                                req: req,
-                                details: {
-                                    reason: 'server_soft_lock',
-                                    lockCount,
-                                    maxLockCount,
-                                    lastActiveAt: user.last_active_at,
-                                    idleMinutes: Math.round(idleMs / 60000)
-                                }
-                            });
-                        }
-                    } else if (req.query.active === '1') {
-                        // ソフトロック中でない通常時のみ、ユーザーの実操作があった場合に last_active_at を更新する
-                        const nowIso = new Date().toISOString();
-                        user.last_active_at = nowIso;
-                        db.run("UPDATE users SET last_active_at = ? WHERE id = ?", [nowIso, user.id]);
-                    }
+                    hasPasskeys = await sessionIdleService.hasActivePasskeys(user, { tenantId });
                 }
 
                 // Fetch fresh RBAC policies to act as a dynamic PEP (Zero Standing Privileges: always base_role = 'user')
@@ -2094,12 +2071,15 @@ app.get('/api/auth/me', (req, res) => {
                 } = user;
 
                 res.json({
+                    authenticated: true,
                     user: safeUser,
                     sessionLocked: isSoftLocked,
                     lockCount,
                     maxLockCount,
                     sessionIdleMinutes,
-                    lastActiveAt: user.last_active_at
+                    lastActiveAt: user.last_active_at,
+                    hasPasskeys,
+                    revokedRole
                 });
             } else {
                 clearSessionCookie(req, res);
@@ -2150,95 +2130,134 @@ function requireAuthAllowLocked(req, res, next) {
                 clearSessionCookie(req, res);
                 return res.status(401).json({ error: 'Session expired. Please sign in again.', code: 'SESSION_EXPIRED' });
             }
-            const sessionIdleTimeoutMs = await getSessionIdleTimeoutMs();
-            const maxLockCount = await getSessionLockMaxCount();
-            if (!(decoded.family_id && decoded.auth_method === 'webauthn_passkey')) {
-                if (!row.last_active_at) {
+            const tenantId = row.tenant_id || decoded.tenant_id || db.DEFAULT_TENANT_ID;
+            const userUuid = row.user_uuid || decoded.user_id || decoded.sub || null;
+            const isVerifiedPasskeyFamily = Boolean(decoded.family_id && decoded.auth_method === 'webauthn_passkey');
+            let familyMeta = null;
+
+            if (isVerifiedPasskeyFamily) {
+                const famCheck = await sessionService.verifySessionFamilyActive(
+                    tenantId,
+                    decoded.family_id,
+                    userUuid,
+                    { skipIdleRevoke: true }
+                );
+                if (!famCheck || !famCheck.active) {
                     clearSessionCookie(req, res);
-                    return res.status(401).json({ error: 'Session expired. Please sign in again.', code: 'SESSION_EXPIRED' });
+                    return res.status(401).json({ error: 'Session family revoked or expired.', code: 'SESSION_REVOKED' });
                 }
-                const hardLogoutTimeoutMs = maxLockCount * sessionIdleTimeoutMs;
-                const lastActiveMs = new Date(row.last_active_at).getTime();
-                if (isNaN(lastActiveMs) || (Date.now() - lastActiveMs >= hardLogoutTimeoutMs)) {
-                    db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [row.id]);
-                    clearSessionCookie(req, res);
-                    return res.status(401).json({ error: 'Maximum session lock duration exceeded. Please sign in again.', code: 'SESSION_EXPIRED' });
-                }
+                familyMeta = famCheck.family || null;
             }
-            req.user = { ...decoded, base_role: 'user', role: 'user' };
+
+            const sessionIdleMinutes = await getSessionIdleMinutes();
+            const sessionIdleTimeoutMs = sessionIdleMinutes * 60 * 1000;
+            const maxLockCount = await getSessionLockMaxCount();
+            const idleEval = sessionIdleService.evaluateSessionIdleState({
+                userRow: row,
+                isPasskeySession: isVerifiedPasskeyFamily,
+                familyMeta,
+                sessionIdleMinutes,
+                maxLockCount
+            });
+
+            if (idleEval.state === 'hard_expired') {
+                await sessionIdleService.applySessionHardLogout({
+                    userRow: row,
+                    tenantId,
+                    familyId: isVerifiedPasskeyFamily ? decoded.family_id : null,
+                    lockCount: idleEval.lockCount,
+                    maxLockCount,
+                    sessionIdleMinutes,
+                    idleMs: idleEval.idleMs,
+                    req,
+                    res,
+                    clearSessionCookieFn: clearSessionCookie,
+                    safeAuditLog,
+                    source: req.originalUrl || 'requireAuthAllowLocked'
+                });
+                return res.status(401).json({ error: 'Maximum session lock duration exceeded. Please sign in again.', code: 'SESSION_EXPIRED' });
+            }
+
+            req.user = {
+                ...decoded,
+                id: row.id,
+                user_uuid: userUuid,
+                userId: userUuid,
+                tenant_id: tenantId,
+                tenantId,
+                email: row.email || decoded.email,
+                name: row.name || decoded.name,
+                base_role: 'user',
+                role: 'user',
+                assumed_role: null
+            };
             req.userRow = row;
             req.maxLockCount = maxLockCount;
+            req.sessionIdleMinutes = sessionIdleMinutes;
             req.sessionIdleTimeoutMs = sessionIdleTimeoutMs;
+            req.isPasskeySession = isVerifiedPasskeyFamily;
             next();
         });
     });
 }
 
 // Auth: Soft Lock Session (configurable idle cycle notification without destroying UI session)
-app.post('/api/auth/session-lock', requireAuthAllowLocked, (req, res) => {
+app.post('/api/auth/session-lock', requireAuthAllowLocked, async (req, res) => {
     const userRow = req.userRow;
     const maxLockCount = req.maxLockCount;
-    const sessionIdleTimeoutMs = req.sessionIdleTimeoutMs || (DEFAULT_SESSION_IDLE_MINUTES * 60 * 1000);
+    const sessionIdleMinutes = req.sessionIdleMinutes || DEFAULT_SESSION_IDLE_MINUTES;
+    const sessionIdleTimeoutMs = req.sessionIdleTimeoutMs || (sessionIdleMinutes * 60 * 1000);
+    const tenantId = userRow.tenant_id || req.user?.tenant_id || db.DEFAULT_TENANT_ID;
     const body = req.body || {};
-    const lastActiveMs = new Date(userRow.last_active_at).getTime();
-    const idleMs = Math.max(0, Date.now() - lastActiveMs);
+    const lastActiveMs = userRow.last_active_at ? new Date(userRow.last_active_at).getTime() : Date.now();
+    const idleMs = Number.isNaN(lastActiveMs) ? 0 : Math.max(0, Date.now() - lastActiveMs);
     const computedCycle = Math.max(1, Number(body.lockCycle) || Math.floor(idleMs / sessionIdleTimeoutMs) || 1);
 
-    if (computedCycle >= maxLockCount) {
-        db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [userRow.id], () => {
-            safeAuditLog({
-                userId: userRow.id,
-                userEmail: userRow.email,
-                eventType: 'session_timeout',
-                action: `ZTA Forced Logout (${computedCycle}/${maxLockCount} Idle Cycles Reached)`,
-                status: 'success',
-                req: req,
-                details: {
-                    reason: 'max_lock_cycles_exceeded',
-                    lockCycle: computedCycle,
-                    maxLockCount,
-                    idleMinutes: Math.round(idleMs / 60000)
-                }
-            });
-            clearSessionCookie(req, res);
-            return res.status(401).json({
-                error: 'Maximum idle lock cycles reached. Forced logout.',
-                code: 'SESSION_EXPIRED',
-                lockCount: computedCycle,
-                maxLockCount
-            });
+    if (computedCycle >= maxLockCount || idleMs >= (maxLockCount * sessionIdleTimeoutMs)) {
+        await sessionIdleService.applySessionHardLogout({
+            userRow,
+            tenantId,
+            familyId: req.isPasskeySession ? req.user?.family_id : null,
+            lockCount: computedCycle,
+            maxLockCount,
+            sessionIdleMinutes,
+            idleMs,
+            req,
+            res,
+            clearSessionCookieFn: clearSessionCookie,
+            safeAuditLog,
+            source: '/api/auth/session-lock'
         });
-        return;
+        return res.status(401).json({
+            error: 'Maximum idle lock cycles reached. Forced logout.',
+            code: 'SESSION_EXPIRED',
+            lockCount: computedCycle,
+            maxLockCount
+        });
     }
 
-    // Keep last_active_at intact so total idle time continues to accumulate across 30m cycles,
-    // and transition Virtual Office presence to Offline.
-    db.run("UPDATE users SET status_text = 'Offline' WHERE id = ?", [userRow.id], () => {
-        safeAuditLog({
-            userId: userRow.id,
-            userEmail: userRow.email,
-            eventType: 'session_timeout',
-            action: `ZTA Session Soft Lock (Cycle ${computedCycle}/${maxLockCount})`,
-            status: 'success',
-            req: req,
-            details: {
-                reason: 'session_soft_lock',
-                lockCycle: computedCycle,
-                maxLockCount,
-                idleMinutes: body.idleMinutes || (computedCycle * Math.round(sessionIdleTimeoutMs / 60000)),
-                lastActiveAt: userRow.last_active_at
-            }
-        });
-        const targetUuid = userRow.user_uuid || String(userRow.id);
-        db.all("SELECT credential_id_hash FROM passkey_credentials WHERE user_id = ? AND status = 'ACTIVE'", [targetUuid], (pkErr, pks) => {
-            res.json({
-                locked: true,
-                lockCount: computedCycle,
-                maxLockCount,
-                lastActiveAt: userRow.last_active_at,
-                hasPasskeys: Array.isArray(pks) && pks.length > 0
-            });
-        });
+    // ZTA 原則: ソフトロック発火時に昇格中 Change Role (active_role_sessions + jit_leases) を即時 REVOKED 化＋監査記録
+    // last_active_at は累計アイドル時間計測のため維持し、status_text を Offline に遷移
+    const lockState = await sessionIdleService.applySessionSoftLock({
+        userRow,
+        tenantId,
+        lockCount: computedCycle,
+        maxLockCount,
+        sessionIdleMinutes,
+        idleMs,
+        req,
+        source: '/api/auth/session-lock',
+        safeAuditLog
+    });
+
+    return res.json({
+        locked: true,
+        lockCount: lockState.lockCount,
+        maxLockCount: lockState.maxLockCount,
+        sessionIdleMinutes: lockState.sessionIdleMinutes,
+        lastActiveAt: lockState.lastActiveAt,
+        hasPasskeys: lockState.hasPasskeys,
+        revokedRole: lockState.revokedRole
     });
 });
 
@@ -2375,6 +2394,8 @@ app.post('/api/auth/unlock-google', requireAuthAllowLocked, async (req, res) => 
 
         const nowIso = new Date().toISOString();
         const onlineStatus = getDefaultOnlineStatusText(userRow);
+        sessionIdleService.clearUserLastActiveThrottle(userRow.id);
+        if (userRow.user_uuid) sessionIdleService.clearUserLastActiveThrottle(userRow.user_uuid);
         db.run("UPDATE users SET status_text = ?, last_active_at = ? WHERE id = ?", [onlineStatus, nowIso, userRow.id], async () => {
             const updatedUser = await buildUnlockedUserPayload({
                 ...userRow,
@@ -2431,7 +2452,7 @@ const ztaReauthDeps = {
     requireAuth,
     verifyReauthProof: passkeyService.verifyReauthProof
 };
-app.use(createPasskeyAuthRouter({ requireAuth }));
+app.use(createPasskeyAuthRouter({ requireAuth, requireAuthAllowLocked }));
 app.use('/api', createIamChangeRoleRouter(ztaReauthDeps));
 app.use('/api', createPdpGovernanceRouter(ztaReauthDeps));
 app.use('/api/audit', requireAuth, createAuditRouter({
@@ -2617,8 +2638,8 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
         // Check DB to make sure user still exists and get latest details
         const lookupByUuid = Boolean(!decoded.id && (decoded.user_id || decoded.sub));
         const lookupSql = lookupByUuid
-            ? "SELECT id, user_uuid, role, native_language FROM users WHERE user_uuid = ?"
-            : "SELECT id, user_uuid, role, native_language FROM users WHERE id = ?";
+            ? "SELECT id, user_uuid, tenant_id, email, role, native_language, status_text, last_active_at FROM users WHERE user_uuid = ?"
+            : "SELECT id, user_uuid, tenant_id, email, role, native_language, status_text, last_active_at FROM users WHERE id = ?";
         const lookupParam = lookupByUuid ? (decoded.user_id || decoded.sub) : decoded.id;
         db.get(lookupSql, [lookupParam], async (dbErr, row) => {
             if (dbErr || !row) {
@@ -2631,6 +2652,65 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
             if (!isContextValid) {
                 return res.status(403).json({ error: 'access_denied', error_description: 'Session context mismatch' });
             }
+
+            // 責務①: Token Exchange 時も Passkey / Legacy 統一アイドル判定（ソフトロック 423 / ハード失効 401）
+            const tenantId = row.tenant_id || decoded.tenant_id || db.DEFAULT_TENANT_ID;
+            const isVerifiedPasskeyFamily = Boolean(decoded.family_id && decoded.auth_method === 'webauthn_passkey');
+            let familyMeta = null;
+            if (isVerifiedPasskeyFamily) {
+                const famCheck = await sessionService.verifySessionFamilyActive(
+                    tenantId,
+                    decoded.family_id,
+                    row.user_uuid || decoded.user_id || decoded.sub,
+                    { skipIdleRevoke: true }
+                );
+                if (!famCheck || !famCheck.active) {
+                    clearSessionCookie(req, res);
+                    return res.status(401).json({ error: 'Session family revoked or expired.', code: 'SESSION_REVOKED' });
+                }
+                familyMeta = famCheck.family || null;
+            }
+            const sessionIdleMinutes = await getSessionIdleMinutes();
+            const maxLockCount = await getSessionLockMaxCount();
+            const idleEval = sessionIdleService.evaluateSessionIdleState({
+                userRow: row,
+                isPasskeySession: isVerifiedPasskeyFamily,
+                familyMeta,
+                sessionIdleMinutes,
+                maxLockCount
+            });
+            if (idleEval.state === 'hard_expired') {
+                await sessionIdleService.applySessionHardLogout({
+                    userRow: row,
+                    tenantId,
+                    familyId: isVerifiedPasskeyFamily ? decoded.family_id : null,
+                    lockCount: idleEval.lockCount,
+                    maxLockCount,
+                    sessionIdleMinutes,
+                    idleMs: idleEval.idleMs,
+                    req,
+                    res,
+                    clearSessionCookieFn: clearSessionCookie,
+                    safeAuditLog,
+                    source: '/api/auth/token-exchange'
+                });
+                return res.status(401).json({ error: 'Session idle timeout exceeded. Please sign in again.', code: 'SESSION_EXPIRED' });
+            }
+            if (idleEval.state === 'soft_locked') {
+                const lockState = await sessionIdleService.applySessionSoftLock({
+                    userRow: row,
+                    tenantId,
+                    lockCount: idleEval.lockCount,
+                    maxLockCount,
+                    sessionIdleMinutes,
+                    idleMs: idleEval.idleMs,
+                    req,
+                    source: '/api/auth/token-exchange',
+                    safeAuditLog
+                });
+                return res.status(423).json(sessionIdleService.buildSessionLockedPayload(lockState));
+            }
+            sessionIdleService.touchUserLastActive(row.id);
 
             // Get user permissions and allowed widgets via ZTA PDP (M-19: Zero Standing Privileges — never use legacy users.role)
             let rbacPolicies;
@@ -2649,8 +2729,10 @@ app.post('/api/auth/token-exchange', express.json(), express.urlencoded({ extend
                 try {
                     const verified = await changeRoleService.verifyAssumedRoleToken(assumedHeader, row.user_uuid || null);
                     if (verified?.assumed_role) roles.push(verified.assumed_role);
-                } catch (_) {
-                    return res.status(401).json({ error: 'invalid_token', error_description: 'Invalid assumed role token' });
+                } catch (roleErr) {
+                    // 責務②: 期限切れ・失効済み Assumed-Role トークンでは 401 にせず通常ユーザーへ優雅にフォールバック
+                    const statusLabel = roleErr?.assumedRoleStatus || roleErr?.details?.assumed_role_status || 'expired';
+                    res.setHeader('X-Assumed-Role-Status', statusLabel === 'revoked' ? 'revoked' : 'expired');
                 }
             }
             const allowed_widgets_set = new Set();
@@ -2729,9 +2811,10 @@ function requireAgentOrUserAuth(req, res, next) {
         token = req.query.access_token;
     }
 
-    // 3. Try to extract token from cookie
+    // 3. Try to extract token from cookie (Passkey access token cookie + legacy token cookie)
     if (!token) {
-        token = req.cookies.token;
+        const cookies = sessionService.extractCookiesFromRequest(req);
+        token = cookies.accessToken || (req.cookies && req.cookies.token) || (cookies.raw && cookies.raw.token) || null;
     }
 
     if (!token) {
@@ -2740,6 +2823,10 @@ function requireAgentOrUserAuth(req, res, next) {
 
     jwt.verify(token, sessionService.getJwtSecret(), { algorithms: ['HS256'] }, (err, decoded) => {
         if (err) {
+            if (err.name === 'TokenExpiredError') {
+                clearAccessTokenCookieOnly(req, res);
+                return res.status(401).json({ error: 'Invalid or expired token', code: 'SESSION_EXPIRED' });
+            }
             return res.status(403).json({ error: 'Invalid or expired token' });
         }
 
@@ -2762,7 +2849,10 @@ function requireAgentOrUserAuth(req, res, next) {
             }
 
             req.user = decoded;
-            // No need to query database for agent tokens, as they are downscoped and transient.
+            // ユーザー紐付き Agent Token での実操作 API 実行時もスロットル付きで last_active_at を自動更新
+            if (decoded.userId && !sessionIdleService.isPassivePollingRequest(req)) {
+                sessionIdleService.touchUserLastActive(decoded.userId);
+            }
             return next();
         }
 
@@ -2794,64 +2884,98 @@ function requireAgentOrUserAuth(req, res, next) {
             return res.status(401).json({ error: 'Session context mismatch. Security policy requires re-authentication.', code: 'SESSION_EXPIRED' });
         }
 
-        // RBAC dynamic policy lookup for user + ZTA session liveness check
-        db.get("SELECT role, native_language, email, status_text, last_active_at FROM users WHERE id = ?", [decoded.id], async (err, row) => {
+        // RBAC dynamic policy lookup for user + ZTA session liveness check (Passkey / Legacy 統一)
+        const lookupByUuid = Boolean(!decoded.id && (decoded.user_id || decoded.sub));
+        const userQuery = lookupByUuid
+            ? "SELECT id, user_uuid, tenant_id, role, native_language, email, status_text, last_active_at FROM users WHERE user_uuid = ?"
+            : "SELECT id, user_uuid, tenant_id, role, native_language, email, status_text, last_active_at FROM users WHERE id = ?";
+        const userParam = lookupByUuid ? (decoded.user_id || decoded.sub) : decoded.id;
+
+        db.get(userQuery, [userParam], async (err, row) => {
             if (err || !row) {
                 clearSessionCookie(req, res);
                 return res.status(401).json({ error: 'User not found in database', code: 'SESSION_EXPIRED' });
             }
 
-            if (!row.last_active_at) {
-                clearSessionCookie(req, res);
-                return res.status(401).json({ error: 'Session terminated. Please sign in again.', code: 'SESSION_EXPIRED' });
+            const tenantId = row.tenant_id || decoded.tenant_id || db.DEFAULT_TENANT_ID;
+            const userUuid = row.user_uuid || decoded.user_id || decoded.sub || null;
+            const isVerifiedPasskeyFamily = Boolean(decoded.family_id && decoded.auth_method === 'webauthn_passkey');
+            let familyMeta = null;
+
+            if (isVerifiedPasskeyFamily) {
+                const famCheck = await sessionService.verifySessionFamilyActive(
+                    tenantId,
+                    decoded.family_id,
+                    userUuid,
+                    { skipIdleRevoke: true }
+                );
+                if (!famCheck || !famCheck.active) {
+                    clearSessionCookie(req, res);
+                    return res.status(401).json({ error: 'Session family revoked or expired.', code: 'SESSION_REVOKED' });
+                }
+                familyMeta = famCheck.family || null;
             }
 
-            const sessionIdleTimeoutMs = await getSessionIdleTimeoutMs();
+            const sessionIdleMinutes = await getSessionIdleMinutes();
             const maxLockCount = await getSessionLockMaxCount();
-            const hardLogoutTimeoutMs = maxLockCount * sessionIdleTimeoutMs;
-            const lastActiveMs = new Date(row.last_active_at).getTime();
-            const idleMs = isNaN(lastActiveMs) ? Infinity : (Date.now() - lastActiveMs);
+            const idleEval = sessionIdleService.evaluateSessionIdleState({
+                userRow: row,
+                isPasskeySession: isVerifiedPasskeyFamily,
+                familyMeta,
+                sessionIdleMinutes,
+                maxLockCount
+            });
 
-            if (idleMs >= hardLogoutTimeoutMs) {
-                db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [decoded.id]);
-                safeAuditLog({
-                    userId: decoded.id,
-                    userEmail: row.email || decoded.email,
-                    eventType: 'session_timeout',
-                    action: `ZTA Server-Side Forced Logout (${req.method} ${req.originalUrl})`,
-                    status: 'blocked',
-                    req: req,
-                    details: {
-                        reason: 'max_lock_cycles_exceeded',
-                        lastActiveAt: row.last_active_at,
-                        maxLockCount,
-                        idleTimeoutMinutes: Math.round(hardLogoutTimeoutMs / 60000)
-                    }
+            if (idleEval.state === 'hard_expired') {
+                await sessionIdleService.applySessionHardLogout({
+                    userRow: row,
+                    tenantId,
+                    familyId: isVerifiedPasskeyFamily ? decoded.family_id : null,
+                    lockCount: idleEval.lockCount,
+                    maxLockCount,
+                    sessionIdleMinutes,
+                    idleMs: idleEval.idleMs,
+                    req,
+                    res,
+                    clearSessionCookieFn: clearSessionCookie,
+                    safeAuditLog,
+                    source: `${req.method} ${req.originalUrl}`
                 });
-                clearSessionCookie(req, res);
                 return res.status(401).json({ error: 'Session idle timeout exceeded. Please sign in again.', code: 'SESSION_EXPIRED' });
             }
 
-            const isSoftLocked = (row.status_text || '').toLowerCase() === 'offline' || (idleMs >= sessionIdleTimeoutMs);
-            if (isSoftLocked) {
-                const lockCount = Math.max(1, Math.min(maxLockCount - 1, Math.floor(idleMs / sessionIdleTimeoutMs) || 1));
-                if ((row.status_text || '').toLowerCase() !== 'offline') {
-                    db.run("UPDATE users SET status_text = 'Offline' WHERE id = ?", [decoded.id]);
-                }
-                return res.status(401).json({
-                    error: 'Session is locked due to inactivity. Please re-authenticate to continue.',
-                    code: 'SESSION_LOCKED',
-                    lockCount,
+            if (idleEval.state === 'soft_locked') {
+                const lockState = await sessionIdleService.applySessionSoftLock({
+                    userRow: row,
+                    tenantId,
+                    lockCount: idleEval.lockCount,
                     maxLockCount,
-                    lastActiveAt: row.last_active_at
+                    sessionIdleMinutes,
+                    idleMs: idleEval.idleMs,
+                    req,
+                    source: `${req.method} ${req.originalUrl}`,
+                    safeAuditLog
                 });
+                return res.status(423).json(sessionIdleService.buildSessionLockedPayload(lockState));
+            }
+
+            // 認証成功・非ロック時の実操作 API で last_active_at をスロットル更新
+            if (!sessionIdleService.isPassivePollingRequest(req)) {
+                sessionIdleService.touchUserLastActive(row.id);
             }
             
             // M-19: Zero Standing Privileges — never use legacy users.role as standing privilege
-            req.user = decoded;
-            req.user.base_role = 'user';
-            req.user.role = 'user';
-            req.user.native_language = row.native_language;
+            req.user = {
+                ...decoded,
+                id: row.id,
+                user_uuid: userUuid,
+                userId: userUuid,
+                tenant_id: tenantId,
+                tenantId,
+                base_role: 'user',
+                role: 'user',
+                native_language: row.native_language
+            };
             
             let rbacPolicies;
             try {
@@ -2991,20 +3115,24 @@ function requireAuth(req, res, next) {
             }
 
             const tenantId = row.tenant_id || decoded.tenant_id || db.DEFAULT_TENANT_ID;
+            const userUuid = row.user_uuid || decoded.user_id || decoded.sub || null;
 
             // M-03: Check signed family_id claim (NOT merely cookie name) and verify auth_session_families DB state + DPoP cnf.jkt
             const isVerifiedPasskeyFamily = Boolean(decoded.family_id && decoded.auth_method === 'webauthn_passkey');
+            let familyMeta = null;
             if (isVerifiedPasskeyFamily) {
                 try {
                     const familyCheck = await sessionService.verifySessionFamilyActive(
                         tenantId,
                         decoded.family_id,
-                        row.user_uuid || decoded.user_id || decoded.sub
+                        userUuid,
+                        { skipIdleRevoke: true }
                     );
                     if (!familyCheck || !familyCheck.active) {
                         clearSessionCookie(req, res);
                         return res.status(401).json({ error: 'Session family revoked or compromised.', code: 'SESSION_REVOKED' });
                     }
+                    familyMeta = familyCheck.family || null;
                 } catch (famErr) {
                     clearSessionCookie(req, res);
                     return res.status(401).json({ error: 'Session family verification failed.', code: 'SESSION_EXPIRED' });
@@ -3052,56 +3180,58 @@ function requireAuth(req, res, next) {
                         code: 'AUTH_POLICY_UNAVAILABLE'
                     });
                 }
+            }
 
-                if (!row.last_active_at) {
-                    clearSessionCookie(req, res);
-                    return res.status(401).json({ error: 'Session terminated. Please sign in again.', code: 'SESSION_EXPIRED' });
-                }
+            // 責務①: Passkey / Legacy 両セッションで統一アイドルルール（sessionIdleMinutes × sessionLockMaxCount）を適用
+            const sessionIdleMinutes = await getSessionIdleMinutes();
+            const maxLockCount = await getSessionLockMaxCount();
+            const idleEval = sessionIdleService.evaluateSessionIdleState({
+                userRow: row,
+                isPasskeySession: isVerifiedPasskeyFamily,
+                familyMeta,
+                sessionIdleMinutes,
+                maxLockCount
+            });
 
-                const sessionIdleTimeoutMs = await getSessionIdleTimeoutMs();
-                const maxLockCount = await getSessionLockMaxCount();
-                const hardLogoutTimeoutMs = maxLockCount * sessionIdleTimeoutMs;
-                const lastActiveMs = new Date(row.last_active_at).getTime();
-                const idleMs = isNaN(lastActiveMs) ? Infinity : (Date.now() - lastActiveMs);
+            if (idleEval.state === 'hard_expired') {
+                await sessionIdleService.applySessionHardLogout({
+                    userRow: row,
+                    tenantId,
+                    familyId: isVerifiedPasskeyFamily ? decoded.family_id : null,
+                    lockCount: idleEval.lockCount,
+                    maxLockCount,
+                    sessionIdleMinutes,
+                    idleMs: idleEval.idleMs,
+                    req,
+                    res,
+                    clearSessionCookieFn: clearSessionCookie,
+                    safeAuditLog,
+                    source: `${req.method} ${req.originalUrl}`
+                });
+                return res.status(401).json({ error: 'Session idle timeout exceeded. Please sign in again.', code: 'SESSION_EXPIRED' });
+            }
 
-                if (idleMs >= hardLogoutTimeoutMs) {
-                    db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [row.id]);
-                    safeAuditLog({
-                        userId: row.id,
-                        userEmail: row.email || decoded.email,
-                        eventType: 'session_timeout',
-                        action: `ZTA Server-Side Forced Logout (${req.method} ${req.originalUrl})`,
-                        status: 'blocked',
-                        req: req,
-                        details: {
-                            reason: 'max_lock_cycles_exceeded',
-                            lastActiveAt: row.last_active_at,
-                            maxLockCount,
-                            idleTimeoutMinutes: Math.round(hardLogoutTimeoutMs / 60000)
-                        }
-                    });
-                    clearSessionCookie(req, res);
-                    return res.status(401).json({ error: 'Session idle timeout exceeded. Please sign in again.', code: 'SESSION_EXPIRED' });
-                }
+            if (idleEval.state === 'soft_locked') {
+                const lockState = await sessionIdleService.applySessionSoftLock({
+                    userRow: row,
+                    tenantId,
+                    lockCount: idleEval.lockCount,
+                    maxLockCount,
+                    sessionIdleMinutes,
+                    idleMs: idleEval.idleMs,
+                    req,
+                    source: `${req.method} ${req.originalUrl}`,
+                    safeAuditLog
+                });
+                return res.status(423).json(sessionIdleService.buildSessionLockedPayload(lockState));
+            }
 
-                const isSoftLocked = (row.status_text || '').toLowerCase() === 'offline' || (idleMs >= sessionIdleTimeoutMs);
-                if (isSoftLocked) {
-                    const lockCount = Math.max(1, Math.min(maxLockCount - 1, Math.floor(idleMs / sessionIdleTimeoutMs) || 1));
-                    if ((row.status_text || '').toLowerCase() !== 'offline') {
-                        db.run("UPDATE users SET status_text = 'Offline' WHERE id = ?", [row.id]);
-                    }
-                    return res.status(401).json({
-                        error: 'Session is locked due to inactivity. Please re-authenticate to continue.',
-                        code: 'SESSION_LOCKED',
-                        lockCount,
-                        maxLockCount,
-                        lastActiveAt: row.last_active_at
-                    });
-                }
+            // 認証成功・非ロック時：パッシブポーリング専用ルート以外で users.last_active_at をスロットル自動更新 (30秒間隔)
+            if (!sessionIdleService.isPassivePollingRequest(req)) {
+                sessionIdleService.touchUserLastActive(row.id);
             }
 
             // Zero Standing Privileges: base session always starts as 'user'
-            const userUuid = row.user_uuid || decoded.user_id || decoded.sub || null;
             req.user = {
                 ...decoded,
                 id: row.id,
@@ -3117,16 +3247,21 @@ function requireAuth(req, res, next) {
                 role: 'user',
                 assumed_role: null,
                 role_session_id: null,
-                workspace_id: null
+                workspace_id: null,
+                assumed_role_expired: false,
+                assumed_role_status: null
             };
             req.assumedRole = null;
             req.activeRole = null;
 
-            // Verify Assumed-Role JWT (Change Role) if presented
+            // 責務②: Assumed-Role JWT (Change Role) 検証（一度だけ実行し、後続 attachAssumedRole での二重検証を防止）
+            // 期限切れ・失効済みであっても通常リクエストを 401 で落とさず通常ユーザーへ優雅にフォールバックし、
+            // X-Assumed-Role-Status ヘッダーで自動復帰を通知する。特権必須ルートでは 403 ASSUMED_ROLE_EXPIRED を返す。
             const explicitAssumed = typeof req.headers['x-assumed-role-token'] === 'string'
                 ? req.headers['x-assumed-role-token'].trim()
                 : null;
             const assumedToken = explicitAssumed || (bearerIsAssumedRole ? bearerToken : null);
+            req._assumedRoleVerified = true;
             if (assumedToken) {
                 try {
                     const verifiedRole = await changeRoleService.verifyAssumedRoleToken(assumedToken, userUuid);
@@ -3136,12 +3271,22 @@ function requireAuth(req, res, next) {
                     req.user.role_session_id = verifiedRole.role_session_id;
                     req.user.workspace_id = verifiedRole.workspace_id || null;
                     req.user.role = verifiedRole.assumed_role;
+                    req.user.assumed_role_expired = false;
+                    req.user.assumed_role_status = 'active';
                 } catch (roleErr) {
-                    const status = roleErr?.statusCode || 401;
-                    return res.status(status).json({
-                        error: roleErr?.message || 'Invalid or expired assumed role token',
-                        code: roleErr?.code || 'INVALID_ASSUMED_ROLE_TOKEN'
-                    });
+                    const rawStatus = roleErr?.assumedRoleStatus || roleErr?.details?.assumed_role_status || (roleErr?.code === 'ROLE_SESSION_REVOKED' ? 'revoked' : 'expired');
+                    const statusLabel = rawStatus === 'revoked' ? 'revoked' : 'expired';
+                    req.assumedRole = null;
+                    req.activeRole = null;
+                    req.user.assumed_role = null;
+                    req.user.role_session_id = null;
+                    req.user.workspace_id = null;
+                    req.user.role = 'user';
+                    req.user.assumed_role_expired = true;
+                    req.user.assumed_role_status = statusLabel;
+                    req.user.assumed_role_error_code = roleErr?.code || 'ASSUMED_ROLE_EXPIRED';
+                    req._assumedRoleExpiredStatus = statusLabel;
+                    res.setHeader('X-Assumed-Role-Status', statusLabel);
                 }
             }
 
@@ -3473,9 +3618,13 @@ app.put('/api/users/:id/role', requireAuth, async (req, res) => {
     };
 
     if (!['iam-admin', 'root-breakglass'].includes(req.user?.assumed_role)) {
-        const msg = 'ロール変更には iam-admin または root-breakglass の Change Role が必要です。';
-        await recordRoleDeny('IAM_ADMIN_REQUIRED', msg);
-        return res.status(403).json({ error: msg, code: 'IAM_ADMIN_REQUIRED' });
+        const isExpired = !req.user?.assumed_role && Boolean(req.user?.assumed_role_expired);
+        const code = isExpired ? 'ASSUMED_ROLE_EXPIRED' : 'IAM_ADMIN_REQUIRED';
+        const msg = isExpired
+            ? '昇格中ロールの有効期限が満了しました。再度 Change Role を行ってください。'
+            : 'ロール変更には iam-admin または root-breakglass の Change Role が必要です。';
+        await recordRoleDeny(code, msg);
+        return res.status(403).json({ error: msg, code });
     }
     const targetNumericId = Number.parseInt(id, 10);
     if (!Number.isFinite(targetNumericId)) {
@@ -6653,7 +6802,9 @@ app.use('/api/core/host', createCoreHostRouter({
     getCalendarClient,
     resolveLocalAiHost,
     isUserOffline,
-    isExternalUser
+    isExternalUser,
+    touchUserLastActive: sessionIdleService.touchUserLastActive,
+    isPassivePollingRequest: sessionIdleService.isPassivePollingRequest
 }));
 
 app.use('/plugin-proxy/:widgetId', requireAuth, async (req, res) => {
@@ -6839,9 +6990,9 @@ const server = app.listen(port, () => {
     console.log("Gemini API endpoint configured with @google/genai");
 });
 
-// R-U4: 期限切れのロールセッション・JIT リースを定期スイープし role:expired / jit:expired 監査を記録
+// R-U4: 全アクティブテナントを対象に期限切れのロールセッション・JIT リースを定期スイープし role:expired / jit:expired 監査を記録
 setInterval(() => {
-    changeRoleService.expireStaleSessionsAndLeases(db.DEFAULT_TENANT_ID).catch(() => {});
+    changeRoleService.expireStaleSessionsAndLeasesForAllTenants().catch(() => {});
 }, 60_000).unref();
 
 // Gemini 3.8 Multimodal Live API WebSocket Proxy

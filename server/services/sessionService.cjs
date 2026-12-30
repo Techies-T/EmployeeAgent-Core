@@ -1349,7 +1349,7 @@ function createSessionService(deps = {}) {
             }
             return enforceAllowedAuthMethod(policy, userRoles, authMethod, { operationMode: mode });
         },
-        async verifySessionFamilyActive(tenantId, familyId, userId, { maxIdleSeconds = null } = {}) {
+        async verifySessionFamilyActive(tenantId, familyId, userId, { maxIdleSeconds = null, skipIdleRevoke = false } = {}) {
             if (!familyId) return { active: false, idleExpired: false, family: null };
             const idleLimitSec = maxIdleSeconds || Number(env.PASSKEY_SESSION_IDLE_SECONDS || 30 * 60);
             const db = getDb();
@@ -1366,21 +1366,107 @@ function createSessionService(deps = {}) {
             if (!fam || fam.status !== 'ACTIVE') {
                 return { active: false, idleExpired: false, family: fam || null };
             }
-            // N-4: サーバー側アイドルタイムアウト判定（既定 30 分）
-            const refTs = fam.last_rotated_at || fam.created_at;
-            if (refTs && idleLimitSec > 0) {
-                const ageMs = Date.now() - new Date(refTs).getTime();
-                if (Number.isFinite(ageMs) && ageMs > idleLimitSec * 1000) {
-                    await revokeSessionFamily({
-                        tenantId,
-                        familyId,
-                        actorId: userId,
-                        reason: 'session_idle_timeout'
-                    }).catch(() => {});
-                    return { active: false, idleExpired: true, family: fam };
+            // 統一アイドル判定（sessionIdleMinutes × sessionLockMaxCount）を利用する呼び出し元では
+            // 30分固定の即時 REVOKED をスキップし、ソフトロック→ハードタイムアウトの統一ルールに委ねる
+            if (!skipIdleRevoke) {
+                const refTs = fam.last_rotated_at || fam.created_at;
+                if (refTs && idleLimitSec > 0) {
+                    const ageMs = Date.now() - new Date(refTs).getTime();
+                    if (Number.isFinite(ageMs) && ageMs > idleLimitSec * 1000) {
+                        await revokeSessionFamily({
+                            tenantId,
+                            familyId,
+                            actorId: userId,
+                            reason: 'session_idle_timeout'
+                        }).catch(() => {});
+                        return { active: false, idleExpired: true, family: fam };
+                    }
                 }
             }
             return { active: true, idleExpired: false, family: fam };
+        },
+        async inspectRefreshTokenFamily({ tenantId = DEFAULT_TENANT_ID, rawRefreshToken }) {
+            if (!rawRefreshToken) return { active: false };
+            const tokenHash = hashToken(rawRefreshToken);
+            const db = getDb();
+            return db.withRlsTransaction('ea_app_role', { tenant_id: tenantId }, async (tx) => {
+                const tok = await tx.get(
+                    `SELECT token_id, family_id, user_id, status, expires_at
+                       FROM auth_refresh_tokens
+                      WHERE tenant_id = ? AND token_hash = ?`,
+                    [tenantId, tokenHash]
+                );
+                if (!tok || tok.status !== 'ACTIVE') {
+                    return { active: false };
+                }
+                if (tok.expires_at && new Date(tok.expires_at).getTime() <= Date.now()) {
+                    return { active: false };
+                }
+                const fam = await tx.get(
+                    `SELECT family_id, user_id, passkey_id, status, created_at, last_rotated_at
+                       FROM auth_session_families
+                      WHERE tenant_id = ? AND family_id = ?`,
+                    [tenantId, tok.family_id]
+                );
+                if (!fam || fam.status !== 'ACTIVE') {
+                    return { active: false };
+                }
+                return {
+                    active: true,
+                    token_id: tok.token_id,
+                    family_id: fam.family_id,
+                    user_id: fam.user_id,
+                    passkey_id: fam.passkey_id,
+                    created_at: fam.created_at,
+                    last_rotated_at: fam.last_rotated_at
+                };
+            });
+        },
+        async revokeOtherUserSessionFamilies({
+            tenantId = DEFAULT_TENANT_ID,
+            userId,
+            excludeFamilyId = null,
+            reason = 'superseded_by_reauth_unlock'
+        }) {
+            if (!userId) return { revoked_families: 0 };
+            const db = getDb();
+            return db.withRlsTransaction(
+                'ea_app_role',
+                { tenant_id: tenantId, actor_id: userId },
+                async (tx) => {
+                    const nowIso = new Date().toISOString();
+                    const families = await tx.all(
+                        `SELECT family_id FROM auth_session_families
+                          WHERE tenant_id = ? AND user_id = ? AND status = 'ACTIVE'`,
+                        [tenantId, userId]
+                    );
+                    const toRevoke = (families || []).filter((f) => !excludeFamilyId || String(f.family_id) !== String(excludeFamilyId));
+                    for (const fam of toRevoke) {
+                        if (tx.dbType === 'postgres') {
+                            await tx.query(
+                                `UPDATE auth_session_families
+                                    SET status = 'REVOKED', revoked_at = COALESCE(revoked_at, NOW())
+                                  WHERE tenant_id = $1 AND family_id = $2 AND status = 'ACTIVE'`,
+                                [tenantId, fam.family_id]
+                            );
+                        } else {
+                            await tx.run(
+                                `UPDATE auth_session_families
+                                    SET status = 'REVOKED', revoked_at = COALESCE(revoked_at, ?)
+                                  WHERE tenant_id = ? AND family_id = ? AND status = 'ACTIVE'`,
+                                [nowIso, tenantId, fam.family_id]
+                            );
+                            await tx.run(
+                                `UPDATE auth_refresh_tokens
+                                    SET status = 'REVOKED'
+                                  WHERE family_id = ? AND status = 'ACTIVE'`,
+                                [fam.family_id]
+                            );
+                        }
+                    }
+                    return { revoked_families: toRevoke.length, reason };
+                }
+            );
         },
         async authenticateRequest(req, _res, next) {
             try {
@@ -1501,6 +1587,8 @@ module.exports = {
     // デフォルトシングルトン
     checkAllowedAuthMethod: defaultInstance.checkAllowedAuthMethod,
     verifySessionFamilyActive: defaultInstance.verifySessionFamilyActive,
+    inspectRefreshTokenFamily: defaultInstance.inspectRefreshTokenFamily,
+    revokeOtherUserSessionFamilies: defaultInstance.revokeOtherUserSessionFamilies,
     authenticateRequest: defaultInstance.authenticateRequest,
     createSessionFamily: defaultInstance.createSessionFamily,
     rotateRefreshToken: defaultInstance.rotateRefreshToken,

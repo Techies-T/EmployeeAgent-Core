@@ -311,12 +311,12 @@ const SystemTab = ({
                                 <input
                                     type="number"
                                     min="1"
-                                    max="120"
+                                    max="60"
                                     value={sessionIdleMinutes ?? 5}
                                     onChange={(e) => {
                                         const val = parseInt(e.target.value, 10);
                                         if (setSessionIdleMinutes) {
-                                            setSessionIdleMinutes(isNaN(val) ? '' : Math.max(1, Math.min(120, val)));
+                                            setSessionIdleMinutes(isNaN(val) ? '' : Math.max(1, Math.min(60, val)));
                                         }
                                     }}
                                     className="w-full px-3 py-2 border border-gray-300 rounded bg-white text-sm text-gray-900 font-mono focus:outline-none focus:border-blue-500"
@@ -329,12 +329,12 @@ const SystemTab = ({
                                 <input
                                     type="number"
                                     min="1"
-                                    max="48"
+                                    max="24"
                                     value={sessionLockMaxCount ?? 6}
                                     onChange={(e) => {
                                         const val = parseInt(e.target.value, 10);
                                         if (setSessionLockMaxCount) {
-                                            setSessionLockMaxCount(isNaN(val) ? '' : Math.max(1, Math.min(48, val)));
+                                            setSessionLockMaxCount(isNaN(val) ? '' : Math.max(1, Math.min(24, val)));
                                         }
                                     }}
                                     className="w-full px-3 py-2 border border-gray-300 rounded bg-white text-sm text-gray-900 font-mono focus:outline-none focus:border-blue-500"
@@ -342,7 +342,7 @@ const SystemTab = ({
                             </div>
                         </div>
                         <p className="text-[11px] text-gray-600">
-                            ※ 操作している間は自動延長されます。デフォルトは <strong>5分 × 6回 = 計30分</strong>（5分無操作で画面一時ロック／バーチャルオフィス Offline 化、計30分連続無操作で完全ログアウト）。
+                            ※ 操作している間は自動延長されます。デフォルトは <strong>5分 × 6回 = 計30分</strong>（範囲: 1〜60分 / 1〜24回）。離席ソフトロック時は昇格中の Change Role も即時通常権限へ自動復帰されます。なお、Change Role の有効期限（15〜120分・作業中でも自動復帰）とは独立した仕組みです。
                         </p>
                     </div>
 

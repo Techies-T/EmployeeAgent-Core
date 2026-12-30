@@ -1,4 +1,9 @@
 import React, { useState, useRef, useEffect } from 'react';
+import {
+    attachSameOriginIframeActivity,
+    notifyIframeUserActivity,
+    IFRAME_ACTIVITY_BRIDGE_SNIPPET
+} from '../utils/iframeActivity';
 
 // Generative UI: HTML Live Preview Component
 const HtmlPreviewCodeBlock = ({ code, onSaveToKnowledge, onOpen }) => {
@@ -6,7 +11,15 @@ const HtmlPreviewCodeBlock = ({ code, onSaveToKnowledge, onOpen }) => {
     const [isExpanded, setIsExpanded] = useState(false);
     const [iframeHeight, setIframeHeight] = useState(520);
     const iframeRef = useRef(null);
+    const cleanupIframeActivityRef = useRef(null);
     const latestHtmlRef = useRef('');
+
+    useEffect(() => {
+        return () => {
+            cleanupIframeActivityRef.current?.();
+            cleanupIframeActivityRef.current = null;
+        };
+    }, []);
 
     const postHtmlToSandbox = React.useCallback(() => {
         if (iframeRef.current?.contentWindow && latestHtmlRef.current) {
@@ -22,6 +35,10 @@ const HtmlPreviewCodeBlock = ({ code, onSaveToKnowledge, onOpen }) => {
         if (viewMode !== 'preview') return undefined;
         const handleResizeMsg = (event) => {
             if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return;
+            if (event.data && event.data.type === 'EA_USER_ACTIVITY') {
+                notifyIframeUserActivity('html-preview');
+                return;
+            }
             if (event.data && event.data.type === 'EA_SANDBOX_READY') {
                 postHtmlToSandbox();
                 return;
@@ -125,6 +142,7 @@ window.onerror = function(msg, url, line, col, error) {
         window.addEventListener('load', () => setTimeout(fireReady, 50));
     }
 })();
+${IFRAME_ACTIVITY_BRIDGE_SNIPPET}
 </script>
 `;
         if (sanitized.includes('<head>')) {
@@ -232,7 +250,14 @@ window.onerror = function(msg, url, line, col, error) {
                     <iframe
                         ref={iframeRef}
                         src="/sandbox-preview-frame"
-                        onLoad={postHtmlToSandbox}
+                        onLoad={() => {
+                            postHtmlToSandbox();
+                            cleanupIframeActivityRef.current?.();
+                            cleanupIframeActivityRef.current = attachSameOriginIframeActivity(
+                                iframeRef.current,
+                                'html-preview'
+                            );
+                        }}
                         style={!isExpanded ? { height: `${iframeHeight}px` } : undefined}
                         className={`w-full rounded-lg border border-gray-200 dark:border-gray-800 bg-white transition-all ${isExpanded ? 'h-[800px]' : 'min-h-[500px]'}`}
                         sandbox="allow-scripts"

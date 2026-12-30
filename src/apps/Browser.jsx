@@ -1,4 +1,9 @@
 import React, { useState, useRef, useEffect } from 'react';
+import {
+    attachSameOriginIframeActivity,
+    notifyIframeUserActivity,
+    IFRAME_ACTIVITY_BRIDGE_SNIPPET
+} from '../utils/iframeActivity';
 
 const Browser = ({ initialUrl, driveFileId, liveContent }) => {
     const [url, setUrl] = useState('');
@@ -6,11 +11,19 @@ const Browser = ({ initialUrl, driveFileId, liveContent }) => {
     const [sandboxHtml, setSandboxHtml] = useState('');
     const [loading, setLoading] = useState(false);
     const iframeRef = useRef(null);
+    const cleanupIframeActivityRef = useRef(null);
     const latestSandboxHtmlRef = useRef('');
+
+    useEffect(() => {
+        return () => {
+            cleanupIframeActivityRef.current?.();
+            cleanupIframeActivityRef.current = null;
+        };
+    }, []);
 
     const postSandboxHtml = React.useCallback(() => {
         if (iframeRef.current?.contentWindow && latestSandboxHtmlRef.current) {
-            const bridge = `<script>window.addEventListener('message',function(e){if(e.source===window.parent&&e.data&&e.data.type==='EA_SANDBOX_RENDER'&&typeof e.data.html==='string'){document.open();document.write(e.data.html);document.close();}});</script>`;
+            const bridge = `<script>window.addEventListener('message',function(e){if(e.source===window.parent&&e.data&&e.data.type==='EA_SANDBOX_RENDER'&&typeof e.data.html==='string'){document.open();document.write(e.data.html);document.close();}});${IFRAME_ACTIVITY_BRIDGE_SNIPPET}</script>`;
             const htmlPayload = latestSandboxHtmlRef.current.includes('<head>')
                 ? latestSandboxHtmlRef.current.replace('<head>', `<head>${bridge}`)
                 : `${bridge}${latestSandboxHtmlRef.current}`;
@@ -31,6 +44,13 @@ const Browser = ({ initialUrl, driveFileId, liveContent }) => {
     useEffect(() => {
         const handleMsg = (event) => {
             if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return;
+            if (event.data && event.data.type === 'EA_USER_ACTIVITY') {
+                // サンドボックスプレビュー（内部ブリッジ注入済み）または同一オリジン表示時のみ受理し、任意外部 URL からの偽装延長を遮断
+                if (Boolean(latestSandboxHtmlRef.current) || event.origin === window.location.origin) {
+                    notifyIframeUserActivity('browser');
+                }
+                return;
+            }
             if (event.data && event.data.type === 'EA_SANDBOX_READY') {
                 postSandboxHtml();
             }
@@ -187,7 +207,16 @@ const Browser = ({ initialUrl, driveFileId, liveContent }) => {
                 <iframe
                     ref={iframeRef}
                     src={sandboxHtml ? '/sandbox-preview-frame' : src}
-                    onLoad={sandboxHtml ? postSandboxHtml : undefined}
+                    onLoad={() => {
+                        if (sandboxHtml) {
+                            postSandboxHtml();
+                        }
+                        cleanupIframeActivityRef.current?.();
+                        cleanupIframeActivityRef.current = attachSameOriginIframeActivity(
+                            iframeRef.current,
+                            'browser'
+                        );
+                    }}
                     style={{ width: '100%', height: '100%', border: 'none', display: 'block' }}
                     title="Browser"
                     sandbox={sandboxHtml ? 'allow-scripts' : 'allow-scripts allow-forms allow-popups'}

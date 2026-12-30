@@ -235,6 +235,7 @@ const SessionLockModal = ({
     lockCycleCount = 1,
     idleMinutes = 5,
     maxLockCount = 6,
+    revokedRole = null,
     onUnlock,
     onLogout
 }) => {
@@ -468,7 +469,7 @@ const SessionLockModal = ({
                     </div>
 
                     {/* Notification Notice */}
-                    <div className="bg-amber-500/10 border border-amber-400/30 rounded-xl p-3.5 mb-5 text-xs text-amber-100 leading-relaxed">
+                    <div className="bg-amber-500/10 border border-amber-400/30 rounded-xl p-3.5 mb-4 text-xs text-amber-100 leading-relaxed">
                         <p className="font-semibold text-amber-200 mb-1">
                             ⚠️ {idleMinutes}分間操作がなかったためセッションを一時ロックしました
                         </p>
@@ -479,6 +480,18 @@ const SessionLockModal = ({
                             ※ あと <strong>{remainingCycles}回（約{remainingMinutes}分）</strong> 無操作が継続すると（計{maxLockCount}回達成時）、自動的に完全ログアウトされます。
                         </p>
                     </div>
+
+                    {revokedRole && (
+                        <div className="bg-indigo-500/15 border border-indigo-400/40 rounded-xl p-3.5 mb-4 text-xs text-indigo-100 leading-relaxed">
+                            <p className="font-semibold text-indigo-200 flex items-center gap-1.5 mb-1">
+                                <span>🛡️</span>
+                                <span>特権ロールを通常権限へ自動復帰しました</span>
+                            </p>
+                            <p className="text-indigo-100/90">
+                                セキュリティ保護のため、昇格中だった特権ロール（<span className="font-mono font-bold text-white">{revokedRole}</span>）を通常権限へ自動復帰しました。ロック解除後に管理操作が必要な場合は、再度 Change Role を実行してください。
+                            </p>
+                        </div>
+                    )}
 
                     {errorMessage && (
                         <div className="mb-4 px-3.5 py-2.5 rounded-lg bg-red-500/20 border border-red-400/40 text-xs text-red-200">

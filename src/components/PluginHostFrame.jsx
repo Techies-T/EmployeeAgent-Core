@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
+import { attachSameOriginIframeActivity, notifyIframeUserActivity } from '../utils/iframeActivity';
 
 /**
  * Modern Web Guidance (`validate-origins`):
@@ -64,6 +65,7 @@ const PluginHostFrame = ({
     onPushNotification = null
 }) => {
     const iframeRef = useRef(null);
+    const cleanupIframeActivityRef = useRef(null);
     const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState(null);
     const [agentToken, setAgentToken] = useState(null);
@@ -209,6 +211,12 @@ const PluginHostFrame = ({
             const data = event.data;
             if (!data || typeof data !== 'object' || !data.type) return;
 
+            // 0. iframe 内のユーザー操作イベントを無操作タイマーへ伝播
+            if (data.type === 'EA_USER_ACTIVITY') {
+                notifyIframeUserActivity(`plugin:${cleanWidgetId}`);
+                return;
+            }
+
             // 1. Plugin ready handshake -> deliver current ZTA token & context immediately
             if (data.type === 'EA_PLUGIN_READY') {
                 if (agentTokenRef.current) {
@@ -290,6 +298,13 @@ const PluginHostFrame = ({
         }
     }, [isLoading, agentToken, sendInitContextToIframe]);
 
+    useEffect(() => {
+        return () => {
+            cleanupIframeActivityRef.current?.();
+            cleanupIframeActivityRef.current = null;
+        };
+    }, []);
+
     return (
         <div className="w-full h-full flex flex-col bg-[#0b0f19] relative">
             {isLoading && !error && (
@@ -326,6 +341,11 @@ const PluginHostFrame = ({
                     onLoad={() => {
                         setIsLoading(false);
                         sendInitContextToIframe();
+                        cleanupIframeActivityRef.current?.();
+                        cleanupIframeActivityRef.current = attachSameOriginIframeActivity(
+                            iframeRef.current,
+                            `plugin:${cleanWidgetId}`
+                        );
                     }}
                     onError={() => {
                         setIsLoading(false);

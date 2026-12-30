@@ -34,7 +34,8 @@ export function hasAssumedRoleToken() {
 }
 
 /**
- * App.jsx のセッション 401 サイレントリフレッシュ / ソフトロック検知ハンドラを登録する（1箇所のみ）。
+ * App.jsx のセッション 423 ソフトロック / 401 サイレントリフレッシュ / 403 特権失効 /
+ * X-Assumed-Role-Status ヘッダー検知ハンドラを登録する（1箇所のみ）。
  * ハンドラにも固定済みの `nativeFetch` のみを渡し、`window.fetch` は経由しない。
  */
 export function registerPrivilegedResponseHandler(handler) {
@@ -70,6 +71,14 @@ export async function privilegedFetch(input, init = {}) {
     };
 
     const response = await nativeFetch(input, nextInit);
+
+    // 防御的クリア: ソフトロック (423) またはサーバーからの特権期限切れ/失効ヘッダーを受信したら
+    // 即座にインメモリ特権トークンを破棄し、後続リクエストへの再送を遮断する
+    const roleStatus = response.headers?.get?.('x-assumed-role-status')?.toLowerCase();
+    if (response.status === 423 || roleStatus === 'expired' || roleStatus === 'revoked') {
+        activeAssumedRoleToken = null;
+    }
+
     if (responseInterceptor) {
         return responseInterceptor(input, nextInit, response, nativeFetch);
     }

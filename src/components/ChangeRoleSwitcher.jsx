@@ -1,11 +1,10 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import ReauthPasskeyModal from './ReauthPasskeyModal';
 import {
     privilegedFetch,
     setAssumedRoleToken,
-    clearAssumedRoleToken,
-    hasAssumedRoleToken
+    clearAssumedRoleToken
 } from '../utils/privilegedFetch';
 
 const DEFAULT_ROLES = [
@@ -101,36 +100,60 @@ function formatCountdown(remainingMs) {
     return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
-const ChangeRoleSwitcher = ({ currentUser, onRoleChanged }) => {
-    const [activeSession, setActiveSession] = useState(
-        currentUser?.assumed_role
+const ChangeRoleSwitcher = ({
+    currentUser,
+    onRoleChanged,
+    onRoleExpired,
+    onSyncActiveRole
+}) => {
+    // App.jsx の user state を単一ソース・オブ・トゥルース (SSOT) として参照し、二重状態・二重フェッチによる競合を排除
+    const userAssumedRole = currentUser?.assumed_role || null;
+    const userRoleSessionId = currentUser?.role_session_id || null;
+    const userWorkspaceId = currentUser?.workspace_id || null;
+    const userRoleExpiresAt = currentUser?.role_expires_at || null;
+    const userActiveJitLeases = currentUser?.active_jit_leases;
+    const userAssumeableRoles = currentUser?.assumeable_roles;
+
+    const activeSession = useMemo(() => (
+        userAssumedRole
             ? {
-                assumed_role: currentUser.assumed_role,
-                role_session_id: currentUser.role_session_id || null,
-                workspace_id: currentUser.workspace_id || null,
-                expires_at: currentUser.role_expires_at || null
+                assumed_role: userAssumedRole,
+                role_session_id: userRoleSessionId,
+                workspace_id: userWorkspaceId,
+                expires_at: userRoleExpiresAt
             }
             : null
-    );
+    ), [userAssumedRole, userRoleSessionId, userWorkspaceId, userRoleExpiresAt]);
+
     const [remainingMs, setRemainingMs] = useState(0);
     const [modalOpen, setModalOpen] = useState(false);
     const [reauthOpen, setReauthOpen] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [error, setError] = useState(null);
+    const expiredNotifiedSessionRef = useRef(null);
 
     // Elevation form state (m-6 / m-12: assumeable_roles が未取得 undefined または空配列 [] の場合は空配列として扱い過剰露出しない)
-    const [fetchedAssumeableIds, setFetchedAssumeableIds] = useState(null);
-    const [activeJitLeases, setActiveJitLeases] = useState([]);
     const [workspacesList, setWorkspacesList] = useState([]);
-    const propAssumeableIds = Array.isArray(currentUser?.assumeable_roles)
-        ? currentUser.assumeable_roles
-            .map((r) => (typeof r === 'string' ? r : r?.role_id))
-            .filter(Boolean)
-        : [];
-    const effectiveAssumeableIds = fetchedAssumeableIds !== null ? fetchedAssumeableIds : propAssumeableIds;
-    const jitLeaseRoleIds = activeJitLeases.map((l) => l.target_role).filter(Boolean);
-    const assumeable = DEFAULT_ROLES.filter(
-        (r) => effectiveAssumeableIds.includes(r.id) || jitLeaseRoleIds.includes(r.id)
+    const activeJitLeases = useMemo(
+        () => (Array.isArray(userActiveJitLeases) ? userActiveJitLeases : []),
+        [userActiveJitLeases]
+    );
+    const effectiveAssumeableIds = useMemo(() => (
+        Array.isArray(userAssumeableRoles)
+            ? userAssumeableRoles
+                .map((r) => (typeof r === 'string' ? r : r?.role_id))
+                .filter(Boolean)
+            : []
+    ), [userAssumeableRoles]);
+    const jitLeaseRoleIds = useMemo(
+        () => activeJitLeases.map((l) => l.target_role).filter(Boolean),
+        [activeJitLeases]
+    );
+    const assumeable = useMemo(
+        () => DEFAULT_ROLES.filter(
+            (r) => effectiveAssumeableIds.includes(r.id) || jitLeaseRoleIds.includes(r.id)
+        ),
+        [effectiveAssumeableIds, jitLeaseRoleIds]
     );
     const [selectedRoleInput, setSelectedRoleInput] = useState(assumeable[0]?.id || '');
     const targetRole = assumeable.length === 0
@@ -139,69 +162,6 @@ const ChangeRoleSwitcher = ({ currentUser, onRoleChanged }) => {
     const [workspaceId, setWorkspaceId] = useState(currentUser?.workspace_id || '');
     const [ttlMinutes, setTtlMinutes] = useState(30);
     const [reason, setReason] = useState('');
-
-    // U-15: currentUser prop の変化を activeSession に同期する
-    useEffect(() => {
-        if (currentUser?.assumed_role) {
-            setActiveSession({
-                assumed_role: currentUser.assumed_role,
-                role_session_id: currentUser.role_session_id || null,
-                workspace_id: currentUser.workspace_id || null,
-                expires_at: currentUser.role_expires_at || null
-            });
-        } else {
-            setActiveSession(null);
-        }
-    }, [currentUser?.assumed_role, currentUser?.role_session_id, currentUser?.workspace_id, currentUser?.role_expires_at]);
-
-    const fetchActiveRole = useCallback(async () => {
-        try {
-            const res = await privilegedFetch('/api/auth/active-role');
-            if (!res.ok) return;
-            const data = await res.json();
-            if (Array.isArray(data?.assumeable_roles)) {
-                setFetchedAssumeableIds(
-                    data.assumeable_roles
-                        .map((r) => (typeof r === 'string' ? r : r?.role_id))
-                        .filter(Boolean)
-                );
-            }
-            if (Array.isArray(data?.active_jit_leases)) {
-                setActiveJitLeases(data.active_jit_leases);
-            }
-            const activeSess = data?.active_session || (data?.assumed_role ? data : null);
-            if (activeSess && activeSess.assumed_role) {
-                if (!hasAssumedRoleToken()) {
-                    // U-15: リロード等でメモリトークンが消失している場合は孤児セッションを自動失効し再昇格を促す
-                    await privilegedFetch('/api/auth/revoke-role', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            role_session_id: activeSess.role_session_id || activeSess.session_id || null,
-                            reason: 'ページリロードによる特権トークン破棄のため自動失効'
-                        })
-                    }).catch(() => {});
-                    clearAssumedRoleToken();
-                    setActiveSession(null);
-                    setError('画面がリロードされたため特権セッションを安全に解除しました。再度 Change Role してください。');
-                    if (typeof onRoleChanged === 'function') {
-                        onRoleChanged(null);
-                    }
-                    return;
-                }
-                setActiveSession({
-                    assumed_role: activeSess.assumed_role,
-                    role_session_id: activeSess.role_session_id || activeSess.session_id || null,
-                    workspace_id: activeSess.workspace_id || null,
-                    expires_at: activeSess.expires_at || null
-                });
-            } else {
-                setActiveSession(null);
-            }
-        } catch {
-            // Keep existing UI state on transient network error
-        }
-    }, [onRoleChanged]);
 
     const fetchWorkspaces = useCallback(async () => {
         try {
@@ -219,15 +179,13 @@ const ChangeRoleSwitcher = ({ currentUser, onRoleChanged }) => {
     }, [workspaceId]);
 
     useEffect(() => {
-        fetchActiveRole();
-    }, [fetchActiveRole]);
-
-    useEffect(() => {
         if (modalOpen) {
-            fetchActiveRole();
+            if (typeof onSyncActiveRole === 'function') {
+                onSyncActiveRole();
+            }
             fetchWorkspaces();
         }
-    }, [modalOpen, fetchActiveRole, fetchWorkspaces]);
+    }, [modalOpen, onSyncActiveRole, fetchWorkspaces]);
 
     // U-04: JIT ロール選択時は対応するアクティブ JIT リースの workspace_id を自動選択
     useEffect(() => {
@@ -241,18 +199,23 @@ const ChangeRoleSwitcher = ({ currentUser, onRoleChanged }) => {
 
     useEffect(() => {
         if (!activeSession?.expires_at) {
+            expiredNotifiedSessionRef.current = null;
             return undefined;
         }
+        const sessionKey = `${activeSession.assumed_role}:${activeSession.role_session_id || activeSession.expires_at}`;
         const expiresMs = new Date(activeSession.expires_at).getTime();
         const tick = () => {
             const diff = expiresMs - Date.now();
             setRemainingMs(Math.max(0, diff));
-            if (diff <= 0) {
-                // U-15: 期限切れ時に毎秒 401 を叩き続けないようローカルで即時クリア
+            if (diff <= 0 && expiredNotifiedSessionRef.current !== sessionKey) {
+                expiredNotifiedSessionRef.current = sessionKey;
+                const expiredRoleName = activeSession.assumed_role;
+                // 通常ログインセッションには一切触れず、特権ロールのみを通常権限へ自動復帰
                 clearAssumedRoleToken();
-                setActiveSession(null);
                 setRemainingMs(0);
-                if (typeof onRoleChanged === 'function') {
+                if (typeof onRoleExpired === 'function') {
+                    onRoleExpired(expiredRoleName, 'expired');
+                } else if (typeof onRoleChanged === 'function') {
                     onRoleChanged(null);
                 }
             }
@@ -260,7 +223,7 @@ const ChangeRoleSwitcher = ({ currentUser, onRoleChanged }) => {
         const timer = setInterval(tick, 1000);
         Promise.resolve().then(tick);
         return () => clearInterval(timer);
-    }, [activeSession?.expires_at, onRoleChanged]);
+    }, [activeSession?.assumed_role, activeSession?.role_session_id, activeSession?.expires_at, onRoleChanged, onRoleExpired]);
 
     const handleRevoke = async () => {
         setSubmitting(true);
@@ -278,7 +241,6 @@ const ChangeRoleSwitcher = ({ currentUser, onRoleChanged }) => {
                 throw new Error(body.message || 'ロール即時復帰に失敗しました。');
             }
             clearAssumedRoleToken();
-            setActiveSession(null);
             setRemainingMs(0);
             if (typeof onRoleChanged === 'function') {
                 onRoleChanged(null);
@@ -348,7 +310,7 @@ const ChangeRoleSwitcher = ({ currentUser, onRoleChanged }) => {
                 expires_at: data.expires_at,
                 access_token: issuedToken
             };
-            setActiveSession(nextSession);
+            expiredNotifiedSessionRef.current = null;
             setModalOpen(false);
             setReason('');
             if (typeof onRoleChanged === 'function') {
@@ -372,7 +334,7 @@ const ChangeRoleSwitcher = ({ currentUser, onRoleChanged }) => {
                         <button
                             type="button"
                             onClick={() => setModalOpen(true)}
-                            title="現在の行使中ロール（クリックで切替）"
+                            title="現在の行使中ロール（特権自動復帰までの残り時間・クリックで切替）"
                             className={`px-2 py-0.5 rounded-full font-semibold flex items-center gap-1.5 border transition ${
                                 activeSession.assumed_role === 'root-breakglass'
                                     ? 'bg-rose-600 text-white border-rose-400'
@@ -495,7 +457,7 @@ const ChangeRoleSwitcher = ({ currentUser, onRoleChanged }) => {
                             )}
 
                             <div>
-                                <label className="block font-semibold text-slate-700 mb-1">2. 有効期限 (TTL)</label>
+                                <label className="block font-semibold text-slate-700 mb-1">2. 有効期限 (TTL：特権自動復帰までの時間)</label>
                                 <div className="grid grid-cols-4 gap-2">
                                     {TTL_OPTIONS.map((m) => (
                                         <button
@@ -511,6 +473,11 @@ const ChangeRoleSwitcher = ({ currentUser, onRoleChanged }) => {
                                             {m} 分
                                         </button>
                                     ))}
+                                </div>
+                                <div className="mt-2 p-2.5 rounded-lg bg-indigo-50 border border-indigo-200 text-[11px] text-indigo-900 leading-relaxed space-y-1">
+                                    <p className="font-semibold text-indigo-950">⏱️ 離席ロックとの違い（独立した 2 つのタイマー）</p>
+                                    <p>・<strong>Change Role 有効期限</strong>: 作業中でも期限到達で自動的に通常権限へ復帰します（通常ログインセッションは継続し、ロックやログアウトはされません）。</p>
+                                    <p>・<strong>離席ソフトロック（システム設定）</strong>: 無操作が続くと画面をロックし、ZTA 原則により昇格中の特権ロールも即時通常権限へ復帰します。</p>
                                 </div>
                             </div>
 

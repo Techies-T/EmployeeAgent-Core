@@ -21,7 +21,17 @@ const clampWindowToViewport = (w) => {
   return { ...w, x, y, width, height };
 };
 
-const Desktop = ({ user, onLogout, config, onRoleChanged }) => {
+const Desktop = ({
+  user,
+  onLogout,
+  config,
+  onRoleChanged,
+  onRoleExpired,
+  onSyncActiveRole,
+  isSessionLocked = false,
+  roleRevertToast = null,
+  onDismissRoleRevertToast
+}) => {
   const [windows, setWindows] = useState([]);
   const [customSkills, setCustomSkills] = useState([]);
   const saveTimeoutRef = useRef(null);
@@ -31,8 +41,11 @@ const Desktop = ({ user, onLogout, config, onRoleChanged }) => {
   const [notifications, setNotifications] = useState([]);
   const notifiedIdsRef = useRef(new Set());
 
-  // プラグインによる未読メッセージ等の動的バックグラウンド監視
+  // プラグインによる未読メッセージ等の動的バックグラウンド監視（ソフトロック中は停止して不要な 423/401 連鎖を防止）
   useEffect(() => {
+    if (isSessionLocked) {
+      return undefined;
+    }
     let intervalId;
 
     const checkPluginUnread = async () => {
@@ -84,7 +97,7 @@ const Desktop = ({ user, onLogout, config, onRoleChanged }) => {
     intervalId = setInterval(checkPluginUnread, 4000);
 
     return () => clearInterval(intervalId);
-  }, [config?.installedWidgets]);
+  }, [config?.installedWidgets, isSessionLocked]);
 
   // 5秒後の自動フェードアウト
   useEffect(() => {
@@ -158,6 +171,9 @@ const Desktop = ({ user, onLogout, config, onRoleChanged }) => {
       isInitialMount.current = false;
       return;
     }
+    if (isSessionLocked) {
+      return;
+    }
 
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
 
@@ -174,7 +190,7 @@ const Desktop = ({ user, onLogout, config, onRoleChanged }) => {
     }, 1000); // Save after 1 second of inactivity
 
     return () => clearTimeout(saveTimeoutRef.current);
-  }, [windows]);
+  }, [windows, isSessionLocked]);
 
   const openWindow = React.useCallback((id, type, title, props = {}) => {
     setWindows(prev => {
@@ -336,6 +352,8 @@ const Desktop = ({ user, onLogout, config, onRoleChanged }) => {
       <MenuBar 
         user={user}
         onRoleChanged={onRoleChanged}
+        onRoleExpired={onRoleExpired}
+        onSyncActiveRole={onSyncActiveRole}
         onLogout={onLogout} 
         onOpenSettings={() => openWindow('settings', 'settings', 'System Settings')}
         onOpenAuditConsole={() => openWindow('audit-console', 'audit-console', 'ZTA 監査コンソール')}
@@ -353,10 +371,41 @@ const Desktop = ({ user, onLogout, config, onRoleChanged }) => {
           display: 'flex',
           flexDirection: 'column',
           gap: '10px',
-          maxWidth: '320px',
+          maxWidth: '360px',
           width: '100%'
         }}
       >
+        {roleRevertToast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-start gap-2.5 p-3.5 bg-slate-900/95 text-white rounded-xl border border-amber-400/50 shadow-2xl select-none"
+            style={{
+              backdropFilter: 'blur(16px)',
+              boxShadow: '0 10px 30px -10px rgba(0, 0, 0, 0.55)'
+            }}
+          >
+            <span className="text-base leading-none shrink-0 mt-0.5">⏱️</span>
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <span className="text-xs font-bold text-amber-300">
+                  Change Role 自動復帰
+                </span>
+                <button
+                  type="button"
+                  onClick={onDismissRoleRevertToast}
+                  aria-label="通知を閉じる"
+                  className="text-slate-300 hover:text-white text-xs font-bold px-1 leading-none cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-100 leading-relaxed">
+                {roleRevertToast.message}
+              </p>
+            </div>
+          </div>
+        )}
         {notifications.map(n => (
           <div
             key={n.id}

@@ -1,6 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { AudioRecorder, AudioPlayer } from '../utils/audioStreamer';
 import { ScreenCaptureManager } from '../utils/screenCapture';
+import {
+    attachSameOriginIframeActivity,
+    notifyIframeUserActivity,
+    IFRAME_ACTIVITY_BRIDGE_SNIPPET
+} from '../utils/iframeActivity';
 
 const AVAILABLE_VOICES = [
     { id: 'Puck', name: 'Puck (快活・親しみやすい男声)' },
@@ -61,6 +66,7 @@ const LiveConcierge = ({ onOpen: _onOpen, user: _user, initialKnowledgeId, initi
     // インスタンス Refs
     const wsRef = useRef(null);
     const dashboardIframeRef = useRef(null);
+    const cleanupIframeActivityRef = useRef(null);
     const audioRecorderRef = useRef(null);
     const audioPlayerRef = useRef(null);
     const screenCaptureRef = useRef(null);
@@ -165,10 +171,21 @@ const LiveConcierge = ({ onOpen: _onOpen, user: _user, initialKnowledgeId, initi
         }
     }, []);
 
+    useEffect(() => {
+        return () => {
+            cleanupIframeActivityRef.current?.();
+            cleanupIframeActivityRef.current = null;
+        };
+    }, []);
+
     // 内蔵 HTML/SVG ダッシュボード iframe 内の READY 通知およびタブクリックイベントを受信し、AI音声解説と同期 (m-1 / R-1b: source 検証 & 長さ制限)
     useEffect(() => {
         const handleIframeMessage = (event) => {
             if (!dashboardIframeRef.current || event.source !== dashboardIframeRef.current.contentWindow) {
+                return;
+            }
+            if (event.data && event.data.type === 'EA_USER_ACTIVITY') {
+                notifyIframeUserActivity('live-concierge-iframe');
                 return;
             }
             if (event.data && event.data.type === 'EA_SANDBOX_READY') {
@@ -176,6 +193,7 @@ const LiveConcierge = ({ onOpen: _onOpen, user: _user, initialKnowledgeId, initi
                 return;
             }
             if (event.data && event.data.type === 'EA_LIVE_TAB_CHANGED' && typeof event.data.tabName === 'string') {
+                notifyIframeUserActivity('live-concierge-tab');
                 const tabName = event.data.tabName.replace(/[\r\n\0]/g, ' ').trim().slice(0, 64);
                 if (!tabName) return;
                 setActiveDashboardTab(tabName);
@@ -493,6 +511,7 @@ const LiveConcierge = ({ onOpen: _onOpen, user: _user, initialKnowledgeId, initi
                             }
                         },
                         onSpeechTurnComplete: (base64Pcm) => {
+                            notifyIframeUserActivity('live-concierge-voice');
                             if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
                                 console.log('[LiveConcierge] Committing voice turn via clientContent...');
                                 setStatusMessage('発話を検出しました。AIが音声応答を生成中...');
@@ -584,6 +603,7 @@ const LiveConcierge = ({ onOpen: _onOpen, user: _user, initialKnowledgeId, initi
     const handleSendText = (e) => {
         e?.preventDefault();
         if (!manualText.trim()) return;
+        notifyIframeUserActivity('live-concierge-text');
 
         const textToSend = manualText.trim();
         setManualText('');
@@ -710,6 +730,7 @@ window.onerror = function(msg) {
         }
     }, true);
 })();
+${IFRAME_ACTIVITY_BRIDGE_SNIPPET}
 </script>
 `;
         if (sanitized.includes('<head>')) {
@@ -933,7 +954,14 @@ window.onerror = function(msg) {
                                 ref={dashboardIframeRef}
                                 title={currentKnowledge?.title || 'Knowledge HTML/SVG Dashboard'}
                                 src="/sandbox-preview-frame"
-                                onLoad={postDashboardHtmlToSandbox}
+                                onLoad={() => {
+                                    postDashboardHtmlToSandbox();
+                                    cleanupIframeActivityRef.current?.();
+                                    cleanupIframeActivityRef.current = attachSameOriginIframeActivity(
+                                        dashboardIframeRef.current,
+                                        'live-concierge-iframe'
+                                    );
+                                }}
                                 className="w-full h-full border-0 bg-white"
                                 sandbox="allow-scripts"
                                 referrerPolicy="no-referrer"

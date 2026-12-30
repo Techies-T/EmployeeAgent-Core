@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState, useMemo } from 'react';
+import { attachSameOriginIframeActivity, notifyIframeUserActivity } from '../utils/iframeActivity';
 
 const ExternalWidget = ({ url, title = "External Widget", widgetId = "unknown" }) => {
     const iframeRef = useRef(null);
+    const cleanupIframeActivityRef = useRef(null);
     const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState(null);
     const [agentToken, setAgentToken] = useState(null);
@@ -68,6 +70,11 @@ const ExternalWidget = ({ url, title = "External Widget", widgetId = "unknown" }
 
             const data = event.data;
             if (!data || typeof data !== 'object' || !data.type) return;
+
+            if (data.type === 'EA_USER_ACTIVITY') {
+                notifyIframeUserActivity(`external-widget:${widgetId}`);
+                return;
+            }
 
             // ZTA トークンの自動更新（サイレントリフレッシュ）要求の処理
             if (data.type === 'REQUEST_A2A_TOKEN') {
@@ -169,8 +176,20 @@ const ExternalWidget = ({ url, title = "External Widget", widgetId = "unknown" }
         return () => window.removeEventListener('message', handleMessage);
     }, [widgetId, trustedOrigin]);
 
+    useEffect(() => {
+        return () => {
+            cleanupIframeActivityRef.current?.();
+            cleanupIframeActivityRef.current = null;
+        };
+    }, []);
+
     const handleIframeLoad = () => {
         setIsLoading(false);
+        cleanupIframeActivityRef.current?.();
+        cleanupIframeActivityRef.current = attachSameOriginIframeActivity(
+            iframeRef.current,
+            `external-widget:${widgetId}`
+        );
         // Send the agent token only to verified cross-origin targetOrigin (never '*')
         if (iframeRef.current && iframeRef.current.contentWindow && agentToken && isCrossOrigin && trustedOrigin) {
             iframeRef.current.contentWindow.postMessage({

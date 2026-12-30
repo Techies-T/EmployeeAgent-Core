@@ -6,6 +6,8 @@ import ChangeRoleSwitcher from './ChangeRoleSwitcher';
 const MenuBar = ({
     user,
     onRoleChanged,
+    onRoleExpired,
+    onSyncActiveRole,
     onLogout,
     onOpenSettings,
     onOpenAuditConsole,
@@ -157,7 +159,12 @@ const MenuBar = ({
             </div>
             <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
                 <div style={{ whiteSpace: 'normal' }} onClick={(e) => e.stopPropagation()}>
-                    <ChangeRoleSwitcher currentUser={user} onRoleChanged={onRoleChanged} />
+                    <ChangeRoleSwitcher
+                        currentUser={user}
+                        onRoleChanged={onRoleChanged}
+                        onRoleExpired={onRoleExpired}
+                        onSyncActiveRole={onSyncActiveRole}
+                    />
                 </div>
                 <button
                     type="button"

@@ -466,8 +466,8 @@ const SystemSettings = ({ user, onOpenApp }) => {
                 payload.localAiTemperature = localAiTemperature;
                 payload.mcpChatSystemInstruction = mcpChatSystemInstruction;
                 payload.mcpChatMaxTurns = mcpChatMaxTurns;
-                payload.sessionIdleMinutes = Math.max(1, Math.min(120, Number(sessionIdleMinutes) || 5));
-                payload.sessionLockMaxCount = Math.max(1, Math.min(48, Number(sessionLockMaxCount) || 6));
+                payload.sessionIdleMinutes = Math.max(1, Math.min(60, Number(sessionIdleMinutes) || 5));
+                payload.sessionLockMaxCount = Math.max(1, Math.min(24, Number(sessionLockMaxCount) || 6));
             }
 
             if (canSeeBase) {
@@ -487,6 +487,16 @@ const SystemSettings = ({ user, onOpenApp }) => {
                 body: JSON.stringify(payload)
             });
             if (res.ok) {
+                if (hasSysSettings) {
+                    setSessionIdleMinutes(payload.sessionIdleMinutes);
+                    setSessionLockMaxCount(payload.sessionLockMaxCount);
+                    window.dispatchEvent(new CustomEvent('ea-config-updated', {
+                        detail: {
+                            sessionIdleMinutes: payload.sessionIdleMinutes,
+                            sessionLockMaxCount: payload.sessionLockMaxCount
+                        }
+                    }));
+                }
                 alert('Settings saved successfully!');
                 if (geminiApiKey) {
                     setIsGeminiConfigured(true);
@@ -1342,7 +1352,7 @@ const SystemSettings = ({ user, onOpenApp }) => {
                                             className="w-full accent-indigo-600 cursor-pointer"
                                         />
                                         <p className="text-[11px] text-gray-500 mt-0.5">
-                                            操作している間は自動延長されます。最後の操作からこの分数が経過すると画面を一時ロックします（デフォルト: 5分）。
+                                            操作している間は自動延長されます。最後の操作からこの分数が経過すると通常セッションの画面を一時ロックし、昇格中の Change Role もセキュリティ保護のため即時通常権限へ自動復帰します（デフォルト: 5分／範囲: 1〜60分）。
                                         </p>
                                     </div>
                                     <div>
@@ -1362,6 +1372,9 @@ const SystemSettings = ({ user, onOpenApp }) => {
                                             onChange={(e) => setSessionLockMaxCount(Number(e.target.value))}
                                             className="w-full accent-indigo-600 cursor-pointer"
                                         />
+                                        <p className="text-[11px] text-gray-500 mt-0.5">
+                                            ※ この設定は「離席時の通常セッション保護（無操作ソフトロック・自動ログアウト）」用です（範囲: 1〜24回）。<strong>Change Role の有効期限（15〜120分・作業中でも時間到達で通常権限へ自動復帰し通常セッションは継続）とは独立</strong>した仕組みです。
+                                        </p>
                                     </div>
                                 </div>
 

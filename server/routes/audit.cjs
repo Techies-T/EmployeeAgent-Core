@@ -139,7 +139,8 @@ function createAuditRouter(deps = {}) {
             }
             if (err instanceof auditService.AuditScopeForbiddenError) {
                 await recordAuditDeny(authCtx, req, null, err.message, { sqliteDb: deps.sqliteDb });
-                return res.status(403).json({ error: err.code, message: err.message });
+                const code = (!authCtx.assumedRole && req.user?.assumed_role_expired) ? 'ASSUMED_ROLE_EXPIRED' : err.code;
+                return res.status(403).json({ error: code, code, message: err.message });
             }
             console.error('[AuditRouter] GET /logs error:', err);
             return res.status(500).json({ error: 'AUDIT_QUERY_FAILED', message: 'Failed to query audit logs.' });
@@ -162,7 +163,8 @@ function createAuditRouter(deps = {}) {
             }
             if (err instanceof auditService.AuditScopeForbiddenError) {
                 await recordAuditDeny(authCtx, req, null, err.message, { sqliteDb: deps.sqliteDb });
-                return res.status(403).json({ error: err.code, message: err.message });
+                const code = (!authCtx.assumedRole && req.user?.assumed_role_expired) ? 'ASSUMED_ROLE_EXPIRED' : err.code;
+                return res.status(403).json({ error: code, code, message: err.message });
             }
             console.error('[AuditRouter] GET /summary error:', err);
             return res.status(500).json({ error: 'AUDIT_SUMMARY_FAILED', message: 'Failed to aggregate audit summary.' });
@@ -180,7 +182,8 @@ function createAuditRouter(deps = {}) {
         } catch (err) {
             if (err instanceof auditService.AuditScopeForbiddenError) {
                 await recordAuditDeny(authCtx, req, req.params.traceId, err.message, { sqliteDb: deps.sqliteDb });
-                return res.status(403).json({ error: err.code, message: err.message });
+                const code = (!authCtx.assumedRole && req.user?.assumed_role_expired) ? 'ASSUMED_ROLE_EXPIRED' : err.code;
+                return res.status(403).json({ error: code, code, message: err.message });
             }
             console.error('[AuditRouter] GET /traces/:traceId error:', err);
             return res.status(500).json({ error: 'AUDIT_TRACE_FAILED', message: 'Failed to retrieve audit trace.' });
@@ -193,7 +196,8 @@ function createAuditRouter(deps = {}) {
         if (!auditService.VERIFY_EXPORT_ROLES.has(authCtx.assumedRole)) {
             const msg = 'Hash chain verification is restricted to audit-admin and pdp-admin.';
             await recordAuditDeny(authCtx, req, 'verify', msg, { sqliteDb: deps.sqliteDb });
-            return res.status(403).json({ error: 'AUDIT_VERIFY_FORBIDDEN', message: msg });
+            const code = (!authCtx.assumedRole && req.user?.assumed_role_expired) ? 'ASSUMED_ROLE_EXPIRED' : 'AUDIT_VERIFY_FORBIDDEN';
+            return res.status(403).json({ error: code, code, message: msg });
         }
 
         try {
@@ -270,7 +274,8 @@ function createAuditRouter(deps = {}) {
             }
             if (err instanceof auditService.AuditScopeForbiddenError) {
                 await recordAuditDeny(authCtx, req, 'export', err.message, { sqliteDb: deps.sqliteDb });
-                return res.status(403).json({ error: err.code, message: err.message });
+                const code = (!authCtx.assumedRole && req.user?.assumed_role_expired) ? 'ASSUMED_ROLE_EXPIRED' : err.code;
+                return res.status(403).json({ error: code, code, message: err.message });
             }
             console.error('[AuditRouter] GET /export error:', err);
             return res.status(500).json({ error: 'AUDIT_EXPORT_FAILED', message: 'Failed to export audit logs.' });
