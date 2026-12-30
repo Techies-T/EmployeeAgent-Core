@@ -233,6 +233,7 @@ const SessionLockModal = ({
     user,
     config = {},
     lockCycleCount = 1,
+    idleMinutes = 5,
     maxLockCount = 6,
     onUnlock,
     onLogout
@@ -399,7 +400,7 @@ const SessionLockModal = ({
     });
 
     const remainingCycles = Math.max(0, maxLockCount - lockCycleCount);
-    const remainingMinutes = remainingCycles * 30;
+    const remainingMinutes = remainingCycles * idleMinutes;
 
     return (
         <>
@@ -441,7 +442,7 @@ const SessionLockModal = ({
                             <span>ZTA セッション保護ロック中</span>
                         </span>
                         <span className="text-xs font-mono text-gray-300 bg-white/10 px-2.5 py-1 rounded-md border border-white/10">
-                            30分タイムアウト: {lockCycleCount} / {maxLockCount} 回目
+                            {idleMinutes}分タイムアウト: {lockCycleCount} / {maxLockCount} 回目
                         </span>
                     </div>
 
@@ -469,7 +470,7 @@ const SessionLockModal = ({
                     {/* Notification Notice */}
                     <div className="bg-amber-500/10 border border-amber-400/30 rounded-xl p-3.5 mb-5 text-xs text-amber-100 leading-relaxed">
                         <p className="font-semibold text-amber-200 mb-1">
-                            ⚠️ 30分間操作がなかったためセッションを一時ロックしました
+                            ⚠️ {idleMinutes}分間操作がなかったためセッションを一時ロックしました
                         </p>
                         <p className="text-amber-100/90">
                             再開するには登録済みパスキー（UV=1 生体認証／PIN）または正規の再認証を行ってください。ロック中の新規パスキー追加登録はセキュリティ上禁止されています。

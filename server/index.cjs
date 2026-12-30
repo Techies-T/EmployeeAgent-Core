@@ -146,9 +146,28 @@ function getContextHashes(req) {
     return { ipHash, uaHash, ip, ua };
 }
 
-// UI側のZTAセッションアイドルタイムアウト（30分: src/App.jsx の IDLE_TIMEOUT_MS と同期）
-const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+// UI側のZTAセッションアイドルタイムアウト（デフォルト: 5分 × 6回 = 計30分で強制ログアウト）
+const DEFAULT_SESSION_IDLE_MINUTES = 5;
 const DEFAULT_SESSION_LOCK_MAX_COUNT = 6;
+let cachedSessionIdleTimeoutMs = DEFAULT_SESSION_IDLE_MINUTES * 60 * 1000;
+
+async function getSessionIdleMinutes() {
+    try {
+        const raw = await db.getSetting('SESSION_IDLE_MINUTES');
+        const parsed = parseInt(raw, 10);
+        if (!isNaN(parsed) && parsed >= 1 && parsed <= 120) {
+            cachedSessionIdleTimeoutMs = parsed * 60 * 1000;
+            return parsed;
+        }
+    } catch (_) {}
+    cachedSessionIdleTimeoutMs = DEFAULT_SESSION_IDLE_MINUTES * 60 * 1000;
+    return DEFAULT_SESSION_IDLE_MINUTES;
+}
+
+async function getSessionIdleTimeoutMs() {
+    const mins = await getSessionIdleMinutes();
+    return mins * 60 * 1000;
+}
 
 async function getSessionLockMaxCount() {
     try {
@@ -173,6 +192,23 @@ function getSessionCookieOptions(req, maxAge = 7 * 24 * 60 * 60 * 1000) {
         path: '/',
         maxAge
     };
+}
+
+// Access Token 期限切れ (TokenExpiredError) 時に Refresh Token (__Host-ea_rt / ea_rt) を巻き添え破棄しないための限定クリア
+function clearAccessTokenCookieOnly(req, res) {
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https' || (req.headers.origin && req.headers.origin.startsWith('https://'));
+    const secure = sessionService.isSecureCookieMode(req);
+    const strictOpts = { httpOnly: true, secure: Boolean(secure), sameSite: 'strict', path: '/' };
+    res.clearCookie('__Host-ea_at', strictOpts);
+    if (!secure) {
+        res.clearCookie('ea_at', strictOpts);
+    }
+    res.clearCookie('token', {
+        httpOnly: true,
+        secure: Boolean(isHttps),
+        sameSite: 'lax',
+        path: '/'
+    });
 }
 
 function clearSessionCookie(req, res) {
@@ -203,7 +239,7 @@ function isUserOffline(user, currentLoginUserId = null) {
     if (statusLower === 'offline') return true;
     if (!user.last_active_at) return true;
     const lastActiveMs = new Date(user.last_active_at).getTime();
-    if (isNaN(lastActiveMs) || (Date.now() - lastActiveMs > SESSION_IDLE_TIMEOUT_MS)) {
+    if (isNaN(lastActiveMs) || (Date.now() - lastActiveMs > cachedSessionIdleTimeoutMs)) {
         return true;
     }
     if (currentLoginUserId && Number(user.id) === Number(currentLoginUserId)) return false;
@@ -452,6 +488,7 @@ app.get('/api/config', async (req, res) => {
             }
         } catch (_) {}
 
+        const sessionIdleMinutes = await getSessionIdleMinutes();
         const sessionLockMaxCount = await getSessionLockMaxCount();
         const pluginCatalogData = await pluginManager.getFullPluginCatalog();
 
@@ -466,6 +503,7 @@ app.get('/api/config', async (req, res) => {
                 aiProvider,
                 operationMode,
                 enforcePasskeyLogin,
+                sessionIdleMinutes,
                 sessionLockMaxCount,
                 installedWidgets: pluginCatalogData.installedWidgets,
                 availableAddons: pluginCatalogData.availableAddons,
@@ -627,6 +665,7 @@ app.get('/api/config', async (req, res) => {
             mcpChatSystemInstruction,
             mcpChatMaxTurns,
             defaultMcpChatSystemInstruction,
+            sessionIdleMinutes,
             sessionLockMaxCount
         });
     } catch (error) {
@@ -641,7 +680,7 @@ async function requireAuthIfConfigured(req, res, next) {
 }
 
 app.post('/api/config', requireAuthIfConfigured, async (req, res) => {
-    const { googleClientId, googleClientSecret, geminiApiKey, geminiModel, claudeApiKey, claudeModel, aiProvider, claudeResearchModel, claudeHtmlSvgModel, claudeMcpChatModel, googleDriveRootId, googleDriveRagFolders, geminiResearchFolderId, nanoBananaModel, geminiResearchModel, geminiHtmlSvgModel, nanoBananaPrompt, deepResearchPrompt, htmlSvgPrompt, mcpServerEndpoint, mcpTokenUrl, mcpClientId, mcpClientSecret, rbacPolicies, mcpQuickPrompts, geminiMcpChatModel, defaultWorkflowId, defaultAssistantPrompt, companyWorkPolicy, antigravityAgentModel, antigravityAgentInstructions, antigravityAgentSafetyPolicy, antigravityAgentExternalPolicyEnabled, antigravityAgentMcpServers, localAiEnabled, localAiHost, localAiModel, localAiTemperature, geminiLiveAvailableModels, geminiLiveDefaultModel, mcpChatSystemInstruction, mcpChatMaxTurns, sessionLockMaxCount } = req.body;
+    const { googleClientId, googleClientSecret, geminiApiKey, geminiModel, claudeApiKey, claudeModel, aiProvider, claudeResearchModel, claudeHtmlSvgModel, claudeMcpChatModel, googleDriveRootId, googleDriveRagFolders, geminiResearchFolderId, nanoBananaModel, geminiResearchModel, geminiHtmlSvgModel, nanoBananaPrompt, deepResearchPrompt, htmlSvgPrompt, mcpServerEndpoint, mcpTokenUrl, mcpClientId, mcpClientSecret, rbacPolicies, mcpQuickPrompts, geminiMcpChatModel, defaultWorkflowId, defaultAssistantPrompt, companyWorkPolicy, antigravityAgentModel, antigravityAgentInstructions, antigravityAgentSafetyPolicy, antigravityAgentExternalPolicyEnabled, antigravityAgentMcpServers, localAiEnabled, localAiHost, localAiModel, localAiTemperature, geminiLiveAvailableModels, geminiLiveDefaultModel, mcpChatSystemInstruction, mcpChatMaxTurns, sessionIdleMinutes, sessionLockMaxCount } = req.body;
 
     try {
         const isConfigured = !!(await db.getSetting('GOOGLE_CLIENT_ID') || process.env.VITE_GOOGLE_CLIENT_ID);
@@ -676,7 +715,7 @@ app.post('/api/config', requireAuthIfConfigured, async (req, res) => {
             antigravityAgentModel !== undefined || antigravityAgentInstructions !== undefined ||
             antigravityAgentSafetyPolicy !== undefined || antigravityAgentExternalPolicyEnabled !== undefined ||
             antigravityAgentMcpServers !== undefined || geminiLiveAvailableModels !== undefined ||
-            geminiLiveDefaultModel !== undefined || sessionLockMaxCount !== undefined
+            geminiLiveDefaultModel !== undefined || sessionIdleMinutes !== undefined || sessionLockMaxCount !== undefined
         );
         if (hasSystemConfigPayload && !hasSysSettings) {
             return res.status(403).json({
@@ -765,6 +804,11 @@ app.post('/api/config', requireAuthIfConfigured, async (req, res) => {
             }
             if (geminiLiveDefaultModel !== undefined) {
                 await db.setSetting('GEMINI_LIVE_DEFAULT_MODEL', geminiLiveDefaultModel);
+            }
+            if (sessionIdleMinutes !== undefined) {
+                const parsedIdle = Math.max(1, Math.min(120, parseInt(sessionIdleMinutes, 10) || DEFAULT_SESSION_IDLE_MINUTES));
+                await db.setSetting('SESSION_IDLE_MINUTES', parsedIdle.toString());
+                cachedSessionIdleTimeoutMs = parsedIdle * 60 * 1000;
             }
             if (sessionLockMaxCount !== undefined) {
                 const parsedMax = Math.max(1, Math.min(48, parseInt(sessionLockMaxCount, 10) || DEFAULT_SESSION_LOCK_MAX_COUNT));
@@ -1780,7 +1824,12 @@ app.get('/api/auth/me', (req, res) => {
                 req: req,
                 details: { reason: err.name === 'TokenExpiredError' ? 'jwt_expired' : 'jwt_invalid' }
             });
-            clearSessionCookie(req, res);
+            if (err.name === 'TokenExpiredError') {
+                // Access Token 10分切れ時に Refresh Token (__Host-ea_rt) を道連れ破棄しない
+                clearAccessTokenCookieOnly(req, res);
+            } else {
+                clearSessionCookie(req, res);
+            }
             return res.status(401).json({ error: 'Invalid or expired token', code: 'SESSION_EXPIRED' });
         }
 
@@ -1844,6 +1893,8 @@ app.get('/api/auth/me', (req, res) => {
                 const tenantId = user.tenant_id || decoded.tenant_id || db.DEFAULT_TENANT_ID;
                 let isSoftLocked = false;
                 let lockCount = 0;
+                const sessionIdleMinutes = await getSessionIdleMinutes();
+                const sessionIdleTimeoutMs = sessionIdleMinutes * 60 * 1000;
                 const maxLockCount = await getSessionLockMaxCount();
 
                 if (isVerifiedPasskeyFamily) {
@@ -1856,8 +1907,16 @@ app.get('/api/auth/me', (req, res) => {
                         clearSessionCookie(req, res);
                         return res.status(401).json({ error: 'Session family revoked or expired.', code: 'SESSION_REVOKED' });
                     }
+                    if (req.query.active === '1') {
+                        const nowIso = new Date().toISOString();
+                        user.last_active_at = nowIso;
+                        db.run(
+                            "UPDATE users SET last_active_at = ?, status_text = CASE WHEN status_text IS NULL OR LOWER(status_text) = 'offline' THEN 'Online' ELSE status_text END WHERE id = ?",
+                            [nowIso, user.id]
+                        );
+                    }
                 } else {
-                    const hardLogoutTimeoutMs = maxLockCount * SESSION_IDLE_TIMEOUT_MS;
+                    const hardLogoutTimeoutMs = maxLockCount * sessionIdleTimeoutMs;
 
                     // ZTA セッション完全終了判定 (明示的ログアウト済 or 強制ログアウト済)
                     if (!user.last_active_at) {
@@ -1871,7 +1930,6 @@ app.get('/api/auth/me', (req, res) => {
                     const lastActiveMs = new Date(user.last_active_at).getTime();
                     const idleMs = Date.now() - lastActiveMs;
 
-                    // 30分 × maxLockCount 回（デフォルト6回＝3時間）を超過した場合は完全強制ログアウト
                     if (isNaN(lastActiveMs) || idleMs >= hardLogoutTimeoutMs) {
                         db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [user.id]);
                         safeAuditLog({
@@ -1886,7 +1944,7 @@ app.get('/api/auth/me', (req, res) => {
                                 lastActiveAt: user.last_active_at,
                                 idleMinutes: Math.round(idleMs / 60000),
                                 maxLockCount,
-                                idleTimeoutMinutesPerCycle: SESSION_IDLE_TIMEOUT_MS / 60000
+                                idleTimeoutMinutesPerCycle: sessionIdleMinutes
                             }
                         });
                         clearSessionCookie(req, res);
@@ -1896,10 +1954,9 @@ app.get('/api/auth/me', (req, res) => {
                         });
                     }
 
-                    // 30分以上（かつ最大回数未満）無操作、または既にソフトロック(Offline)状態の場合はソフトロック状態を維持
-                    isSoftLocked = idleMs >= SESSION_IDLE_TIMEOUT_MS || (user.status_text || '').toLowerCase() === 'offline';
+                    isSoftLocked = idleMs >= sessionIdleTimeoutMs || (user.status_text || '').toLowerCase() === 'offline';
                     lockCount = isSoftLocked
-                        ? Math.min(maxLockCount, Math.max(1, Math.floor(idleMs / SESSION_IDLE_TIMEOUT_MS) || 1))
+                        ? Math.min(maxLockCount, Math.max(1, Math.floor(idleMs / sessionIdleTimeoutMs) || 1))
                         : 0;
 
                     if (isSoftLocked) {
@@ -2041,6 +2098,7 @@ app.get('/api/auth/me', (req, res) => {
                     sessionLocked: isSoftLocked,
                     lockCount,
                     maxLockCount,
+                    sessionIdleMinutes,
                     lastActiveAt: user.last_active_at
                 });
             } else {
@@ -2060,7 +2118,11 @@ function requireAuthAllowLocked(req, res, next) {
     if (!token) return res.status(401).json({ error: 'Not authenticated', code: 'SESSION_EXPIRED' });
     jwt.verify(token, sessionService.getJwtSecret(), { algorithms: ['HS256'] }, (err, decoded) => {
         if (err) {
-            clearSessionCookie(req, res);
+            if (err.name === 'TokenExpiredError') {
+                clearAccessTokenCookieOnly(req, res);
+            } else {
+                clearSessionCookie(req, res);
+            }
             return res.status(401).json({ error: 'Invalid or expired token', code: 'SESSION_EXPIRED' });
         }
         if (
@@ -2088,13 +2150,14 @@ function requireAuthAllowLocked(req, res, next) {
                 clearSessionCookie(req, res);
                 return res.status(401).json({ error: 'Session expired. Please sign in again.', code: 'SESSION_EXPIRED' });
             }
+            const sessionIdleTimeoutMs = await getSessionIdleTimeoutMs();
             const maxLockCount = await getSessionLockMaxCount();
             if (!(decoded.family_id && decoded.auth_method === 'webauthn_passkey')) {
                 if (!row.last_active_at) {
                     clearSessionCookie(req, res);
                     return res.status(401).json({ error: 'Session expired. Please sign in again.', code: 'SESSION_EXPIRED' });
                 }
-                const hardLogoutTimeoutMs = maxLockCount * SESSION_IDLE_TIMEOUT_MS;
+                const hardLogoutTimeoutMs = maxLockCount * sessionIdleTimeoutMs;
                 const lastActiveMs = new Date(row.last_active_at).getTime();
                 if (isNaN(lastActiveMs) || (Date.now() - lastActiveMs >= hardLogoutTimeoutMs)) {
                     db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [row.id]);
@@ -2105,19 +2168,21 @@ function requireAuthAllowLocked(req, res, next) {
             req.user = { ...decoded, base_role: 'user', role: 'user' };
             req.userRow = row;
             req.maxLockCount = maxLockCount;
+            req.sessionIdleTimeoutMs = sessionIdleTimeoutMs;
             next();
         });
     });
 }
 
-// Auth: Soft Lock Session (30-min idle cycle notification without destroying UI session)
+// Auth: Soft Lock Session (configurable idle cycle notification without destroying UI session)
 app.post('/api/auth/session-lock', requireAuthAllowLocked, (req, res) => {
     const userRow = req.userRow;
     const maxLockCount = req.maxLockCount;
+    const sessionIdleTimeoutMs = req.sessionIdleTimeoutMs || (DEFAULT_SESSION_IDLE_MINUTES * 60 * 1000);
     const body = req.body || {};
     const lastActiveMs = new Date(userRow.last_active_at).getTime();
     const idleMs = Math.max(0, Date.now() - lastActiveMs);
-    const computedCycle = Math.max(1, Number(body.lockCycle) || Math.floor(idleMs / SESSION_IDLE_TIMEOUT_MS) || 1);
+    const computedCycle = Math.max(1, Number(body.lockCycle) || Math.floor(idleMs / sessionIdleTimeoutMs) || 1);
 
     if (computedCycle >= maxLockCount) {
         db.run("UPDATE users SET status_text = 'Offline', last_active_at = NULL WHERE id = ?", [userRow.id], () => {
@@ -2160,7 +2225,7 @@ app.post('/api/auth/session-lock', requireAuthAllowLocked, (req, res) => {
                 reason: 'session_soft_lock',
                 lockCycle: computedCycle,
                 maxLockCount,
-                idleMinutes: body.idleMinutes || (computedCycle * (SESSION_IDLE_TIMEOUT_MS / 60000)),
+                idleMinutes: body.idleMinutes || (computedCycle * Math.round(sessionIdleTimeoutMs / 60000)),
                 lastActiveAt: userRow.last_active_at
             }
         });
@@ -2741,8 +2806,9 @@ function requireAgentOrUserAuth(req, res, next) {
                 return res.status(401).json({ error: 'Session terminated. Please sign in again.', code: 'SESSION_EXPIRED' });
             }
 
+            const sessionIdleTimeoutMs = await getSessionIdleTimeoutMs();
             const maxLockCount = await getSessionLockMaxCount();
-            const hardLogoutTimeoutMs = maxLockCount * SESSION_IDLE_TIMEOUT_MS;
+            const hardLogoutTimeoutMs = maxLockCount * sessionIdleTimeoutMs;
             const lastActiveMs = new Date(row.last_active_at).getTime();
             const idleMs = isNaN(lastActiveMs) ? Infinity : (Date.now() - lastActiveMs);
 
@@ -2766,9 +2832,9 @@ function requireAgentOrUserAuth(req, res, next) {
                 return res.status(401).json({ error: 'Session idle timeout exceeded. Please sign in again.', code: 'SESSION_EXPIRED' });
             }
 
-            const isSoftLocked = (row.status_text || '').toLowerCase() === 'offline' || (idleMs >= SESSION_IDLE_TIMEOUT_MS);
+            const isSoftLocked = (row.status_text || '').toLowerCase() === 'offline' || (idleMs >= sessionIdleTimeoutMs);
             if (isSoftLocked) {
-                const lockCount = Math.max(1, Math.min(maxLockCount - 1, Math.floor(idleMs / SESSION_IDLE_TIMEOUT_MS) || 1));
+                const lockCount = Math.max(1, Math.min(maxLockCount - 1, Math.floor(idleMs / sessionIdleTimeoutMs) || 1));
                 if ((row.status_text || '').toLowerCase() !== 'offline') {
                     db.run("UPDATE users SET status_text = 'Offline' WHERE id = ?", [decoded.id]);
                 }
@@ -2853,7 +2919,12 @@ function requireAuth(req, res, next) {
     jwt.verify(sessionToken, sessionService.getJwtSecret(), { algorithms: ['HS256'] }, (err, decoded) => {
         if (err) {
             // N-A1: 署名未検証 JWT のデコード内容による DB 状態変更は行わない
-            clearSessionCookie(req, res);
+            if (err.name === 'TokenExpiredError') {
+                // Access Token 10分切れ時に Refresh Token (__Host-ea_rt) を道連れ破棄しない
+                clearAccessTokenCookieOnly(req, res);
+            } else {
+                clearSessionCookie(req, res);
+            }
             return res.status(401).json({ error: 'Invalid or expired token', code: 'SESSION_EXPIRED' });
         }
 
@@ -2987,8 +3058,9 @@ function requireAuth(req, res, next) {
                     return res.status(401).json({ error: 'Session terminated. Please sign in again.', code: 'SESSION_EXPIRED' });
                 }
 
+                const sessionIdleTimeoutMs = await getSessionIdleTimeoutMs();
                 const maxLockCount = await getSessionLockMaxCount();
-                const hardLogoutTimeoutMs = maxLockCount * SESSION_IDLE_TIMEOUT_MS;
+                const hardLogoutTimeoutMs = maxLockCount * sessionIdleTimeoutMs;
                 const lastActiveMs = new Date(row.last_active_at).getTime();
                 const idleMs = isNaN(lastActiveMs) ? Infinity : (Date.now() - lastActiveMs);
 
@@ -3012,9 +3084,9 @@ function requireAuth(req, res, next) {
                     return res.status(401).json({ error: 'Session idle timeout exceeded. Please sign in again.', code: 'SESSION_EXPIRED' });
                 }
 
-                const isSoftLocked = (row.status_text || '').toLowerCase() === 'offline' || (idleMs >= SESSION_IDLE_TIMEOUT_MS);
+                const isSoftLocked = (row.status_text || '').toLowerCase() === 'offline' || (idleMs >= sessionIdleTimeoutMs);
                 if (isSoftLocked) {
-                    const lockCount = Math.max(1, Math.min(maxLockCount - 1, Math.floor(idleMs / SESSION_IDLE_TIMEOUT_MS) || 1));
+                    const lockCount = Math.max(1, Math.min(maxLockCount - 1, Math.floor(idleMs / sessionIdleTimeoutMs) || 1));
                     if ((row.status_text || '').toLowerCase() !== 'offline') {
                         db.run("UPDATE users SET status_text = 'Offline' WHERE id = ?", [row.id]);
                     }

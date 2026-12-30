@@ -111,6 +111,7 @@ const SystemSettings = ({ user, onOpenApp }) => {
     const [localAiHost, setLocalAiHost] = useState('http://localhost:11434');
     const [localAiModel, setLocalAiModel] = useState('gemma4:26b-mlx');
     const [localAiTemperature, setLocalAiTemperature] = useState('0.7');
+    const [sessionIdleMinutes, setSessionIdleMinutes] = useState(5);
     const [sessionLockMaxCount, setSessionLockMaxCount] = useState(6);
 
     // Live Concierge States
@@ -347,6 +348,9 @@ const SystemSettings = ({ user, onOpenApp }) => {
                 if (data.defaultMcpChatSystemInstruction !== undefined) {
                     setDefaultMcpChatSystemInstruction(data.defaultMcpChatSystemInstruction);
                 }
+                if (data.sessionIdleMinutes !== undefined) {
+                    setSessionIdleMinutes(Number(data.sessionIdleMinutes) || 5);
+                }
                 if (data.sessionLockMaxCount !== undefined) {
                     setSessionLockMaxCount(Number(data.sessionLockMaxCount) || 6);
                 }
@@ -462,6 +466,7 @@ const SystemSettings = ({ user, onOpenApp }) => {
                 payload.localAiTemperature = localAiTemperature;
                 payload.mcpChatSystemInstruction = mcpChatSystemInstruction;
                 payload.mcpChatMaxTurns = mcpChatMaxTurns;
+                payload.sessionIdleMinutes = Math.max(1, Math.min(120, Number(sessionIdleMinutes) || 5));
                 payload.sessionLockMaxCount = Math.max(1, Math.min(48, Number(sessionLockMaxCount) || 6));
             }
 
@@ -1318,23 +1323,46 @@ const SystemSettings = ({ user, onOpenApp }) => {
                                     </div>
                                 </div>
 
-                                <div className="pt-3 border-t border-gray-100">
-                                    <div className="flex justify-between items-center mb-1">
-                                        <label className="text-xs font-semibold text-gray-800">
-                                            🔒 ZTA セッションロック最大反復回数 (30分無操作 × N回で強制ログアウト)
-                                        </label>
-                                        <span className="text-xs font-mono text-amber-700 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
-                                            30分 × {sessionLockMaxCount || 6}回 = 計 {(Number(sessionLockMaxCount) || 6) * 30}分
-                                        </span>
+                                <div className="pt-3 border-t border-gray-100 space-y-3">
+                                    <div>
+                                        <div className="flex justify-between items-center mb-1">
+                                            <label className="text-xs font-semibold text-gray-800">
+                                                ⏱️ ZTA ソフトロックまでの無操作時間（分）
+                                            </label>
+                                            <span className="text-xs font-mono text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
+                                                {sessionIdleMinutes || 5}分
+                                            </span>
+                                        </div>
+                                        <input
+                                            type="range"
+                                            min="1"
+                                            max="60"
+                                            value={sessionIdleMinutes || 5}
+                                            onChange={(e) => setSessionIdleMinutes(Number(e.target.value))}
+                                            className="w-full accent-indigo-600 cursor-pointer"
+                                        />
+                                        <p className="text-[11px] text-gray-500 mt-0.5">
+                                            操作している間は自動延長されます。最後の操作からこの分数が経過すると画面を一時ロックします（デフォルト: 5分）。
+                                        </p>
                                     </div>
-                                    <input
-                                        type="range"
-                                        min="1"
-                                        max="24"
-                                        value={sessionLockMaxCount || 6}
-                                        onChange={(e) => setSessionLockMaxCount(Number(e.target.value))}
-                                        className="w-full accent-indigo-600 cursor-pointer"
-                                    />
+                                    <div>
+                                        <div className="flex justify-between items-center mb-1">
+                                            <label className="text-xs font-semibold text-gray-800">
+                                                🔒 ZTA セッションロック最大反復回数（無操作 × N回で強制ログアウト）
+                                            </label>
+                                            <span className="text-xs font-mono text-amber-800 bg-amber-50 px-2 py-0.5 rounded border border-amber-300">
+                                                {sessionIdleMinutes || 5}分 × {sessionLockMaxCount || 6}回 = 計 {(Number(sessionIdleMinutes) || 5) * (Number(sessionLockMaxCount) || 6)}分
+                                            </span>
+                                        </div>
+                                        <input
+                                            type="range"
+                                            min="1"
+                                            max="24"
+                                            value={sessionLockMaxCount || 6}
+                                            onChange={(e) => setSessionLockMaxCount(Number(e.target.value))}
+                                            className="w-full accent-indigo-600 cursor-pointer"
+                                        />
+                                    </div>
                                 </div>
 
                                 <div className="pt-2 flex justify-end">

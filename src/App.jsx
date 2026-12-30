@@ -16,16 +16,21 @@ const nativeFetch = typeof window !== 'undefined' && typeof window.fetch === 'fu
     ? window.fetch.bind(window)
     : null;
 
-// ZTA 無操作タイムアウト閾値 (30分)
-const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+// ZTA 無操作タイムアウト閾値のデフォルト (5分 × 6回 = 計30分で強制ログアウト)
+const DEFAULT_IDLE_MINUTES = 5;
 // 定期セッション検証間隔 (60秒)
 const SESSION_CHECK_INTERVAL_MS = 60 * 1000;
-// デフォルトの最大ロック回数 (30分 × 6回 = 3時間)
+// デフォルトの最大ロック回数
 const DEFAULT_MAX_LOCK_COUNT = 6;
 
 const App = () => {
     const [user, setUser] = useState(null);
-    const [config, setConfig] = useState({ isConfigured: false, clientId: '', sessionLockMaxCount: DEFAULT_MAX_LOCK_COUNT });
+    const [config, setConfig] = useState({
+        isConfigured: false,
+        clientId: '',
+        sessionIdleMinutes: DEFAULT_IDLE_MINUTES,
+        sessionLockMaxCount: DEFAULT_MAX_LOCK_COUNT
+    });
     const [loadingConfig, setLoadingConfig] = useState(true);
     const [loadingSession, setLoadingSession] = useState(true);
     const [authNotice, setAuthNotice] = useState('');
@@ -37,6 +42,7 @@ const App = () => {
     const isLoggingOutRef = useRef(false);
     const isSessionLockedRef = useRef(false);
     const lastNotifiedCycleRef = useRef(0);
+    const idleMinutesRef = useRef(DEFAULT_IDLE_MINUTES);
     const maxLockCountRef = useRef(DEFAULT_MAX_LOCK_COUNT);
     const refreshInFlightRef = useRef(null);
 
@@ -50,6 +56,15 @@ const App = () => {
     useEffect(() => {
         isSessionLockedRef.current = isSessionLocked;
     }, [isSessionLocked]);
+
+    useEffect(() => {
+        const parsedIdle = parseInt(config?.sessionIdleMinutes, 10);
+        if (!isNaN(parsedIdle) && parsedIdle >= 1 && parsedIdle <= 120) {
+            idleMinutesRef.current = parsedIdle;
+        } else {
+            idleMinutesRef.current = DEFAULT_IDLE_MINUTES;
+        }
+    }, [config?.sessionIdleMinutes]);
 
     useEffect(() => {
         const parsed = parseInt(config?.sessionLockMaxCount, 10);
@@ -213,8 +228,10 @@ const App = () => {
                 setUser((prev) => (prev ? { ...prev, hasPasskeys: data.hasPasskeys } : prev));
             }
             if (res.status === 401 && data?.code === 'SESSION_EXPIRED') {
+                const cycleMins = idleMinutesRef.current || DEFAULT_IDLE_MINUTES;
+                const maxC = data?.maxLockCount || maxLockCountRef.current;
                 await forceLogoutWithNotice(
-                    `30分の無操作タイムアウトが規定回数（${data?.maxLockCount || maxLockCountRef.current}回）に達したため、セキュリティ保護により強制ログアウトしました。`,
+                    `${cycleMins}分の無操作タイムアウトが規定回数（${maxC}回 / 計${maxC * cycleMins}分）に達したため、セキュリティ保護により強制ログアウトしました。`,
                     'session_timeout',
                     { idleMinutes, lockCycles: cycle, trigger: 'max_lock_cycles_exceeded' }
                 );
@@ -416,6 +433,9 @@ const App = () => {
                 if (data.maxLockCount) {
                     maxLockCountRef.current = Number(data.maxLockCount);
                 }
+                if (data.sessionIdleMinutes) {
+                    idleMinutesRef.current = Number(data.sessionIdleMinutes);
+                }
                 if (data.sessionLocked) {
                     const cycle = Number(data.lockCount) || 1;
                     isSessionLockedRef.current = true;
@@ -513,16 +533,18 @@ const App = () => {
         const lastMousePos = { x: null, y: null };
 
         const evaluateIdleState = (now, triggerSource) => {
+            const cycleMins = idleMinutesRef.current || DEFAULT_IDLE_MINUTES;
+            const idleTimeoutMs = cycleMins * 60 * 1000;
             const idleTime = now - lastActivityRef.current;
-            if (idleTime < IDLE_TIMEOUT_MS) return false;
+            if (idleTime < idleTimeoutMs) return false;
 
             const maxCycles = maxLockCountRef.current || DEFAULT_MAX_LOCK_COUNT;
-            const cycles = Math.max(1, Math.floor(idleTime / IDLE_TIMEOUT_MS));
+            const cycles = Math.max(1, Math.floor(idleTime / idleTimeoutMs));
             const idleMinutes = Math.round(idleTime / 60000);
 
             if (cycles >= maxCycles) {
                 forceLogoutWithNotice(
-                    `30分の無操作タイムアウトが規定回数（${maxCycles}回 / 計${maxCycles * 30}分）に達したため、セキュリティ保護により強制ログアウトしました。`,
+                    `${cycleMins}分の無操作タイムアウトが規定回数（${maxCycles}回 / 計${maxCycles * cycleMins}分）に達したため、セキュリティ保護により強制ログアウトしました。`,
                     'session_timeout',
                     { idleMinutes, lockCycles: cycles, trigger: triggerSource }
                 );
@@ -699,6 +721,7 @@ const App = () => {
                         user={user}
                         config={config}
                         lockCycleCount={lockCycleCount || 1}
+                        idleMinutes={Number(config?.sessionIdleMinutes) || DEFAULT_IDLE_MINUTES}
                         maxLockCount={Number(config?.sessionLockMaxCount) || DEFAULT_MAX_LOCK_COUNT}
                         onUnlock={handleUnlockSession}
                         onLogout={handleLogout}

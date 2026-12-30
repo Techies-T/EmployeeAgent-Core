@@ -3,6 +3,20 @@
 本プロジェクトのすべての主要な変更履歴は本ファイルに記録されます。
 フォーマットは [Keep a Changelog](https://keepachangelog.com/ja/1.0.0/) に準拠し、バージョン番号は [セマンティック バージョニング](https://semver.org/lang/ja/) に従います。
 
+## [EA-Core v2.0.0-beta.5] - 2026-12-30
+
+### ⏱️ 作業中強制ログアウト修正 ＆ 無操作ソフトロック時間（`sessionIdleMinutes`）のパラメータ化
+- **Access Token 期限切れ時の Refresh Token Cookie 誤破棄を修正 (`server/index.cjs`)**:
+  - `clearAccessTokenCookieOnly()` を新設し、`/api/auth/me`・`requireAuthAllowLocked`・`requireAuth` で `TokenExpiredError`（10 分 TTL 満了）が発生した際に `__Host-ea_at` / `ea_at` / `token` のみをクリアし、Refresh Token（`__Host-ea_rt` / `ea_rt`）を保持するよう修正（改ざん・無効・ハイジャック・失効・ハードタイムアウト時は従来どおり全 Cookie を破棄）。
+  - `/api/auth/me` の検証済みパスキーセッション分岐でも `active=1` 時に `users.last_active_at` と `status_text`（`Offline` → `Online`）を更新するよう修正。
+  - これにより、MCP 接続テスト等の操作中に 30 分未満でサイレントリフレッシュが失敗し強制ログアウトされる不具合を解消。
+- **無操作ソフトロック分数のテナント共通パラメータ化 ＆ デフォルト `5分 × 6回 = 計30分` 化 (`server/index.cjs`, `src/App.jsx`, `src/components/SessionLockModal.jsx`, `src/apps/SystemSettings.jsx`, `src/apps/SystemSettings/tabs/SystemTab.jsx`)**:
+  - 固定定数 `SESSION_IDLE_TIMEOUT_MS` を廃止し、`/api/config` で動的変更できる `sessionIdleMinutes`（1〜60 分、デフォルト `5` 分）を導入。
+  - Core Admin（コア認証設定）の `sessionLockMaxCount` 直上に `sessionIdleMinutes` の調整 UI と合計自動ログアウト時間（デフォルト **`5分 × 6回 = 計30分`**）の動的表示を追加。
+  - ソフトロックモーダルおよび強制ログアウト通知メッセージも `sessionIdleMinutes` と `sessionLockMaxCount` に連動して動的表示するよう改善。
+
+---
+
 ## [EA-Core v2.0.0-beta.4] - 2026-12-26
 
 ### 🔑 パスキーログイン後の強制ログアウト誤検知バグ修正
